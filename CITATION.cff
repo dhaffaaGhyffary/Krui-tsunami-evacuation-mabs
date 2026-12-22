@@ -1,0 +1,18 @@
+cff-version: 1.2.0
+message: "Jika Anda memakai model atau data ini, mohon sitasi sebagai berikut."
+title: "Krui Tsunami Evacuation MABS (NetLogo): simulasi evakuasi tsunami multi-agen berbasis GIS"
+type: software
+version: "7.2"
+license: MIT
+authors:
+  - family-names: "Ghyffary"
+    given-names: "Moch Dhaffa Abduzar"
+  - family-names: "Mayaguezz"
+    given-names: "Henky"
+keywords:
+  - tsunami evacuation
+  - agent-based simulation
+  - NetLogo
+  - pre-evacuation delay
+  - Krui
+  - Lampung

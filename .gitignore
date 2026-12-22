@@ -1,0 +1,20 @@
+# hasil BehaviorSpace & ekspor besar
+model/output/*
+!model/output/congestion/
+model/output/congestion/*
+!model/output/congestion/.gitkeep
+!model/output/failed/
+model/output/failed/*
+!model/output/failed/.gitkeep
+results/raw/
+*.nlogo~
+*.nlogox~
+.DS_Store
+Thumbs.db
+~$*
+
+# GIS temporary & index files
+*.sbn
+*.sbx
+*.shp.xml
+*.lock
