@@ -1,0 +1,3174 @@
+<?xml version="1.0" encoding="utf-8"?>
+<model version="NetLogo 7.0.3" snapToGrid="true">
+  <code><![CDATA[;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;;  EVACUATION MODEL - KRUI v7.2                                     ;;
+;;  Mostafizi et al. (2019) & Widiyanto et al. (2021)             ;;
+;;  Golden Time: variabel golden_time_sec (default 1500 dtk = 25 mnt) | 1 tick = 1 detik                      ;;
+;;  v7.2: export-failed-agents otomatis pada run pertama (seperti export kemacetan);
+;;        folder cadangan output/congestion/ bila output/failed/ tidak ada
+;;  v7.1: tambah export-failed-agents (CSV lokasi jiwa yang gagal evakuasi,
+;;        aktif hanya bila export_failed? = true; hasil simulasi TIDAK berubah)
+;;  UPDATE v5 (KRUI):                                              ;;
+;;  - 3 MODA: pejalan kaki, motor, mobil                           ;;
+;;  - Okupansi: 1 mobil = 4 orang ; 1 motor = 2 orang              ;;
+;;  - Populasi dari SHP point (sudah dikali di QGIS) -> 1 titik=1 orang ;;
+;;  - Plot: Evacuation Progress (per moda) + Road Congestion       ;;
+;;  - Export congestion map ke CSV untuk analisis GIS              ;;
+;;  PERUBAHAN v5:                                                   ;;
+;;  - Congestion pejalan kaki DIHAPUS sepenuhnya                   ;;
+;;    Pejalan berjalan dengan kecepatan tetap tanpa dipengaruhi    ;;
+;;    kemacetan kendaraan di ruas jalan yang sama.                 ;;
+;;  - Variabel ambang_kemacetan_pejalan & faktor_min_pejalan       ;;
+;;    dihapus dari globals dan setup-init-val                      ;;
+;;  - crowd & crowd_max tetap direkam di roads untuk export GIS    ;;
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+extensions [gis]
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;;;;;;;;;;;;;;; BREEDS ;;;;;;;;;;;;;;
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+breed [ residents    resident    ]
+breed [ pedestrians  pedestrian  ]
+breed [ cars         car         ]
+breed [ motorcycles  motorcycle  ]
+breed [ intersections intersection ]
+directed-link-breed [ roads road ]
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;;;;;;;;;;;;; VARIABLES ;;;;;;;;;;;;;
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+residents-own [
+  init_dest
+  reached?
+  current_int
+  moving?
+  evacuated?
+  speed
+  decision        ; 1 = pejalan kaki | 2 = mobil | 3 = motor
+  miltime
+  home_x          ; koordinat rumah (patch) untuk peta jiwa yang gagal
+  home_y
+]
+
+roads-own [
+  crowd
+  traffic
+  mid-x
+  mid-y
+  traffic_max     ; puncak traffic (kendaraan) yang pernah tercatat di ruas ini
+  crowd_max       ; puncak crowd (pejalan kaki) yang pernah tercatat di ruas ini
+]
+
+intersections-own [
+  id
+  previous
+  fscore
+  gscore
+  evac-path
+  is-shelter?
+]
+
+pedestrians-own [
+  current_int
+  safe_zone
+  next_int
+  moving?
+  evacuated?
+  speed
+  path
+  decision
+  home_x
+  home_y
+]
+
+cars-own [
+  current_int
+  moving?
+  evacuated?
+  next_int
+  safe_zone
+  speed
+  path
+  decision
+  car_ahead
+  space_hw
+  speed_diff
+  acc
+  road_on
+  occupants       ; jumlah penumpang (selalu 4)
+  member_homes    ; list [home_x home_y int_x int_y] tiap penumpang
+]
+
+motorcycles-own [
+  current_int
+  moving?
+  evacuated?
+  next_int
+  safe_zone
+  speed
+  path
+  decision
+  occupants       ; jumlah penumpang (selalu 2)
+  member_homes    ; list [home_x home_y int_x int_y] tiap penumpang
+]
+
+globals [
+  ev_times
+  mouse-was-down?
+  road_network
+  population_distribution
+  shelter_locations
+  evacuation_rate
+  deceleration
+  patch_to_meter
+  patch_to_feet
+  fd_to_ftps
+  fd_to_mph
+  tick_to_sec
+  min_lon
+  min_lat
+  shelter_intersections
+  debug_mode
+  max_astar_iterations
+  household_size       ; tidak dipakai lagi (populasi dari SHP)
+  total_agents_spawned ; untuk verifikasi di output
+  total_people         ; jumlah ORANG dikunci saat spawn (denominator tetap pelaporan)
+
+  ; Pengelompokan kendaraan -> 1 unit
+  ;   mobil : setiap 4 resident decision=2 -> 1 mobil (occupants=4)
+  ;   motor : setiap 2 resident decision=3 -> 1 motor (occupants=2)
+  ; Counter direset setiap load-population
+  car_group_counter
+  moto_group_counter
+  peak_congestion      ; nilai kemacetan tertinggi selama simulasi
+  current_congestion   ; nilai kemacetan saat ini
+
+  golden_time_sec      ; batas waktu simulasi (detik) - SATU sumber untuk go & BehaviorSpace
+  unrouted_people      ; orang tanpa rute (evac-path kosong) -> tidak terlayani
+  evac_curve           ; list: jumlah ORANG terevakuasi pada tiap tick (kurva kumulatif)
+
+  export_failed?       ; true -> tulis CSV lokasi jiwa yang gagal pada akhir run (peta)
+  failed_log           ; catatan jiwa gagal yang hilang saat spawn (tanpa rute, kelompok gagal)
+  car_pending          ; anggota kelompok mobil yang belum lengkap
+  moto_pending         ; anggota kelompok motor yang belum lengkap
+
+  bobot_motor          ; bobot kontribusi motor ke "traffic" (0.5x mobil)
+  ; DIHAPUS v5: ambang_kemacetan_pejalan -> tidak ada congestion pejalan
+  ; DIHAPUS v5: faktor_min_pejalan       -> tidak ada congestion pejalan
+]
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;;;;;;;;;; HELPER FUNCTIONS ;;;;;;;;;
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+to-report mouse-clicked?
+  report (mouse-was-down? = true and not mouse-down?)
+end
+
+to-report find-origins
+  let origins []
+  ask residents [
+    set origins lput min-one-of intersections [ distance myself ] origins
+  ]
+  set origins remove-duplicates origins
+  report origins
+end
+
+to-report rayleigh-random [sigma]
+  report (sqrt((- ln(1 - random-float 1)) * (2 * (sigma ^ 2))))
+end
+
+to make-decision
+  ; Pembagian moda: Persen_Pejalan% pejalan, Persen_Motor% motor, sisanya mobil
+  let rnd random-float 100
+  ifelse (rnd < Persen_Pejalan) [
+    set decision 1                                ; pejalan kaki
+    set miltime ((rayleigh-random Sebaran_Tunda_Pejalan) + Tunda_Awal_Pejalan) * 60 / tick_to_sec
+  ][
+    ifelse (rnd < (Persen_Pejalan + Persen_Motor)) [
+      set decision 3                              ; motor
+      set miltime ((rayleigh-random Sebaran_Tunda_Kendaraan) + Tunda_Awal_Kendaraan) * 60 / tick_to_sec
+    ][
+      set decision 2                              ; mobil
+      set miltime ((rayleigh-random Sebaran_Tunda_Kendaraan) + Tunda_Awal_Kendaraan) * 60 / tick_to_sec
+    ]
+  ]
+end
+
+to mark-evacuated
+  if not evacuated? [
+    set color green
+    set moving? false
+    set evacuated? true
+    set ev_times lput (ticks * tick_to_sec / 60) ev_times
+  ]
+end
+
+to-report is-heading-right? [link_heading direction]
+  if direction = "north" [ if abs(subtract-headings   0 link_heading) <= 90 [report true]]
+  if direction = "east"  [ if abs(subtract-headings  90 link_heading) <= 90 [report true]]
+  if direction = "south" [ if abs(subtract-headings 180 link_heading) <= 90 [report true]]
+  if direction = "west"  [ if abs(subtract-headings 270 link_heading) <= 90 [report true]]
+  report false
+end
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;;;;;;; A* PATHFINDING ;;;;;;;;;;;;;;
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+to-report Astar [source gl gls]
+  let rchd?    false
+  let dstn     nobody
+  let closedset []
+  let openset   []
+  let iterations 0
+
+  if source = nobody or gl = nobody or not any? gls [
+    if debug_mode [output-print "A*: Invalid input parameters"]
+    report []
+  ]
+
+  ask intersections [set previous -1]
+
+  set openset lput [who] of source openset
+  ask source [
+    set gscore 0
+    set fscore (gscore + distance gl)
+  ]
+
+  while [not empty? openset and (not rchd?) and iterations < max_astar_iterations] [
+    set iterations iterations + 1
+    let current Astar-smallest openset
+
+    if member? current [who] of gls [
+      set dstn intersection current
+      set rchd? true
+    ]
+
+    set openset   remove current openset
+    set closedset lput current closedset
+
+    ask intersection current [
+      ask out-road-neighbors [
+        let tent_g [gscore] of myself + [link-length] of (road [who] of myself who)
+        let tent_f tent_g + distance gl
+
+        if (member? who closedset and (tent_f >= fscore)) [stop]
+
+        if (not member? who closedset or (tent_f < fscore)) [
+          set previous current
+          set gscore   tent_g
+          set fscore   tent_f
+          if not member? who openset [
+            set openset lput who openset
+          ]
+        ]
+      ]
+    ]
+  ]
+
+  let route []
+  ifelse dstn != nobody [
+    while [[previous] of dstn != -1] [
+      set route fput [who] of dstn route
+      set dstn intersection ([previous] of dstn)
+    ]
+  ][
+    set route []
+  ]
+  report route
+end
+
+to-report Astar-smallest [who_list]
+  let min_who  0
+  let min_fscr 100000000
+  foreach who_list [ [?1] ->
+    let fscr [fscore] of intersection ?1
+    if fscr < min_fscr [
+      set min_fscr fscr
+      set min_who  ?1
+    ]
+  ]
+  report min_who
+end
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;;; VEHICULAR MOVEMENT — GM MODEL ;;;
+;;; Widiyanto et al. (2021) §II.6.6;;
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+to move-gm
+  ; Cari mobil terdekat di depan dalam cone 150 ft, sudut 20°
+  set car_ahead cars in-cone (150 / patch_to_feet) 20
+  set car_ahead car_ahead with [self != myself]
+  set car_ahead car_ahead with [not evacuated?]
+  set car_ahead car_ahead with [moving?]
+  set car_ahead car_ahead with [abs(subtract-headings heading [heading] of myself) < 160]
+  set car_ahead car_ahead with [distance myself > 0.0001]
+  set car_ahead min-one-of car_ahead [distance myself]
+
+  ifelse is-turtle? car_ahead [
+    set space_hw   distance car_ahead
+    set speed_diff [speed] of car_ahead - speed
+
+    ifelse space_hw < (6 / patch_to_feet) [
+      ; Terlalu dekat → berhenti
+      set speed 0
+    ][
+      ; Hitung akselerasi GM
+      set acc (Sensitivitas_Mobil / fd_to_mph * 5280 / patch_to_feet) * (1 / (space_hw ^ 2)) * speed_diff
+      set speed speed + acc
+      if speed > (space_hw - (6 / patch_to_feet)) [
+        set speed min list (space_hw - (6 / patch_to_feet)) [speed] of car_ahead
+      ]
+    ]
+    if speed > (Kecepatan_Maks_Mobil / fd_to_mph) [set speed (Kecepatan_Maks_Mobil / fd_to_mph)]
+    if speed < 0 [set speed 0]
+  ][
+    ; Bebas → akselerasi
+    if speed < (Kecepatan_Maks_Mobil / fd_to_mph) [
+      set speed speed + (Akselerasi_Mobil / fd_to_ftps * tick_to_sec)
+    ]
+    if speed > (Kecepatan_Maks_Mobil / fd_to_mph) [set speed (Kecepatan_Maks_Mobil / fd_to_mph)]
+  ]
+
+  if speed > distance next_int [set speed distance next_int]
+end
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;;;;;;; SETUP INITIAL VALUES ;;;;;;;;
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+to setup-init-val
+  ; Variabel internal — tidak menimpa slider interface
+  set deceleration          25
+  set debug_mode            true
+  set max_astar_iterations  10000
+  set ev_times              []
+  set car_group_counter     0
+  set moto_group_counter    0
+  set peak_congestion       0
+  set current_congestion    0
+  set golden_time_sec       1500   ; golden time Krui = 25 menit
+  set unrouted_people       0
+  set evac_curve            []
+  set export_failed?        false
+  set failed_log            []
+  set car_pending           []
+  set moto_pending          []
+
+  ; Bobot motor terhadap traffic kendaraan (0.5x mobil)
+  ; Catatan v5: bobot_motor hanya dipakai untuk traffic kendaraan di roads.
+  ; Pejalan kaki tidak lagi dipengaruhi oleh traffic (congestion pejalan dihapus).
+  set bobot_motor 0.5
+end
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;;;;;;;;; READ GIS FILES ;;;;;;;;;;;;
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+to read-gis-files
+  gis:load-coordinate-system "road_network/road_network.prj"
+  set road_network            gis:load-dataset "road_network/road_network.shp"
+  set population_distribution gis:load-dataset "population_distribution/population_distribution.shp"
+  set shelter_locations       gis:load-dataset "shelter_locations/shelter_locations.shp"
+
+  let world_envelope (gis:envelope-union-of
+    (gis:envelope-of road_network)
+    (gis:envelope-of population_distribution))
+  let netlogo_envelope (list (min-pxcor + 1) (max-pxcor - 1) (min-pycor + 1) (max-pycor - 1))
+  gis:set-transformation world_envelope netlogo_envelope
+
+  let world_width  item 1 world_envelope - item 0 world_envelope
+  let world_height item 3 world_envelope - item 2 world_envelope
+  let world_ratio  world_height / world_width
+  let netlogo_width  (max-pxcor - 1) - (min-pxcor + 1)
+  let netlogo_height (max-pycor - 1) - (min-pycor + 1)
+  let netlogo_ratio  netlogo_height / netlogo_width
+
+  set patch_to_meter max (list (world_width / netlogo_width) (world_height / netlogo_height))
+  set patch_to_feet  patch_to_meter * 3.281
+  set tick_to_sec    1.0
+  set fd_to_ftps     patch_to_feet / tick_to_sec
+  set fd_to_mph      fd_to_ftps * 0.682
+
+  ifelse world_ratio < netlogo_ratio [
+    set min_lon item 0 world_envelope - patch_to_meter
+    set min_lat item 2 world_envelope -
+      ((netlogo_ratio - world_ratio) / netlogo_ratio / 2) * netlogo_height * patch_to_meter - patch_to_meter
+  ][
+    set min_lon item 0 world_envelope -
+      ((world_ratio - netlogo_ratio) / world_ratio / 2) * netlogo_width * patch_to_meter - patch_to_meter
+    set min_lat item 2 world_envelope - patch_to_meter
+  ]
+end
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;;;;;;;;; LOAD ROAD NETWORK ;;;;;;;;;
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+to load-network
+  ask intersections [die]
+  ask roads [die]
+
+  foreach gis:feature-list-of road_network [ i ->
+    let direction gis:property-value i "DIRECTION"
+    foreach gis:vertex-lists-of i [ j ->
+      let prev -1
+      foreach j [ k ->
+        if length (gis:location-of k) = 2 [
+          let x item 0 gis:location-of k
+          let y item 1 gis:location-of k
+          let curr 0
+          ifelse any? intersections with [xcor = x and ycor = y] [
+            set curr [who] of one-of intersections with [xcor = x and ycor = y]
+          ][
+            create-intersections 1 [
+              set xcor x
+              set ycor y
+              set size  0.1
+              set shape "square"
+              set color white
+              set curr  who
+              set is-shelter? false
+              set evac-path   []
+            ]
+          ]
+          if prev != -1 and prev != curr [
+            ifelse direction = "two-way" [
+              ask intersection prev [create-road-to intersection curr]
+              ask intersection curr [create-road-to intersection prev]
+            ][
+              if is-heading-right? ([towards intersection curr] of intersection prev) direction [
+                ask intersection prev [create-road-to intersection curr]
+              ]
+              if is-heading-right? ([towards intersection prev] of intersection curr) direction [
+                ask intersection curr [create-road-to intersection prev]
+              ]
+            ]
+          ]
+          set prev curr
+        ]
+      ]
+    ]
+  ]
+
+  ask roads [
+    set color     black
+    set thickness 0.05
+    set mid-x     mean [xcor] of both-ends
+    set mid-y     mean [ycor] of both-ends
+    set traffic   0
+    set crowd     0
+    set traffic_max 0
+    set crowd_max   0
+  ]
+
+  output-print (word "Network: " count intersections " intersections, " count roads " roads")
+end
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;;;;;;;;;;; LOAD SHELTERS ;;;;;;;;;;;
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+to load-shelters
+  let shelter_count 0
+  let search_radius 20
+
+  output-print "Loading shelters..."
+
+  foreach gis:feature-list-of shelter_locations [ i ->
+    foreach gis:vertex-lists-of i [ j ->
+      foreach j [ k ->
+        if length (gis:location-of k) = 2 [
+          let x item 0 gis:location-of k
+          let y item 1 gis:location-of k
+          let nearest_int min-one-of intersections [distancexy x y]
+
+          if nearest_int != nobody [
+            let dist [distancexy x y] of nearest_int
+            if dist < search_radius [
+              ask nearest_int [
+                if not is-shelter? [
+                  set is-shelter?    true
+                  set color          red
+                  set size           4
+                  set shape          "house"
+                  set shelter_count  shelter_count + 1
+                ]
+              ]
+            ]
+          ]
+        ]
+      ]
+    ]
+  ]
+
+  output-print (word "Shelters Loaded: " shelter_count)
+
+  if shelter_count = 0 [
+    output-print "WARNING: No shelters found! Creating emergency shelter..."
+    ask one-of intersections [
+      set is-shelter? true
+      set color  yellow
+      set size   6
+      set shape  "star"
+    ]
+  ]
+end
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;;;;;;;;;;; LOAD POPULATION ;;;;;;;;;
+;;                                          ;;
+;; KRUI v5:                                 ;;
+;; - Populasi diambil dari SHP point yang   ;;
+;;   SUDAH dikali di QGIS (1 titik=1 orang).;;
+;;   Tidak ada pengali di dalam kode.       ;;
+;; - Tanpa kelompok umur. Semua pejalan     ;;
+;;   memakai 1 kecepatan: N(Kecepatan_Pejalan,      ;;
+;;   Variasi_Kecepatan_Pejalan).            ;;
+;; - Moda ditentukan make-decision:         ;;
+;;   1=pejalan, 2=mobil(4 org), 3=motor(2). ;;
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+to load-population
+  ask residents    [die]
+  ask pedestrians  [die]
+  ask cars         [die]
+  ask motorcycles  [die]
+
+  set car_group_counter    0
+  set moto_group_counter   0
+  set total_agents_spawned 0
+  set failed_log           []
+  set car_pending          []
+  set moto_pending         []
+
+  ; SHP populasi sudah dikali di QGIS -> spawn 1 resident per titik (TANPA pengali)
+  foreach gis:feature-list-of population_distribution [ i ->
+    foreach gis:vertex-lists-of i [ j ->
+      foreach j [ k ->
+        if length (gis:location-of k) = 2 [
+          let x item 0 gis:location-of k
+          let y item 1 gis:location-of k
+
+          create-residents 1 [
+            set xcor x
+            set ycor y
+            set home_x xcor
+            set home_y ycor
+            set shape    "dot"
+            set size     2
+            set color    brown
+            set moving?  false
+            set evacuated? false
+            set reached? false
+            set init_dest min-one-of intersections [distance myself]
+
+            ; Kecepatan pejalan kaki (satu kelompok, tanpa umur)
+            set speed random-normal Kecepatan_Pejalan Variasi_Kecepatan_Pejalan
+            ; Konversi ft/s -> patch/tick
+            set speed speed / fd_to_ftps
+            if speed < 0.001 [set speed 0.001]
+
+            make-decision
+            if immediate_evacuation [set miltime 0]
+          ]
+          set total_agents_spawned total_agents_spawned + 1
+        ]
+      ]
+    ]
+  ]
+
+  ; Kunci total ORANG sekali di sini: tiap resident = 1 orang.
+  ; Dipakai sebagai denominator tetap agar laporan selalu rekonsiliasi.
+  set total_people count residents
+
+  let n_bldg length gis:feature-list-of population_distribution
+  output-print "========================================="
+  output-print (word "Titik populasi (SHP)    : " n_bldg)
+  output-print (word "Total penduduk (orang)  : " total_people)
+  output-print "----------------------------------------"
+  output-print (word "Pejalan kaki            : "
+    count residents with [decision = 1])
+  output-print (word "Motor (orang)           : "
+    count residents with [decision = 3])
+  output-print (word "Mobil (orang)           : "
+    count residents with [decision = 2])
+  output-print (word "Est. unit motor (/2)    : "
+    int (count residents with [decision = 3] / 2))
+  output-print (word "Est. unit mobil (/4)    : "
+    int (count residents with [decision = 2] / 4))
+  output-print "========================================="
+end
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;;;;;;;; LOAD ROUTES (A*) ;;;;;;;;;;;
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+to load-routes
+  ask intersections [set evac-path []]
+
+  let origins find-origins
+  set shelter_intersections intersections with [is-shelter?]
+
+  if count shelter_intersections = 0 [
+    output-print "CRITICAL ERROR: No shelters! Route calculation cancelled."
+    stop
+  ]
+
+  output-print (word "Calculating routes to " count shelter_intersections " shelters...")
+  output-print (word "From " length origins " origin points...")
+
+  let route_success 0
+  let route_fail    0
+
+  ask turtles with [member? self origins] [
+    let closest min-one-of shelter_intersections [distance myself]
+    if closest != nobody [
+      set evac-path Astar self closest shelter_intersections
+      ifelse not empty? evac-path [
+        set route_success route_success + 1
+      ][
+        set route_fail route_fail + 1
+        if debug_mode and route_fail <= 5 [
+          output-print (word "ROUTE FAIL: Int " who " → Shelter " [who] of closest)
+        ]
+      ]
+    ]
+  ]
+
+  output-print (word "Rute berhasil: " route_success
+    " (" precision (route_success / max (list 1 (route_success + route_fail)) * 100) 1 "%)")
+  output-print (word "Rute gagal   : " route_fail)
+
+  if route_fail > route_success [
+    output-print "WARNING: Lebih banyak rute gagal — cek konektivitas road network."
+  ]
+end
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;;;;;;;;;;;;;;; LOAD 1/2 ;;;;;;;;;;;;
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+to load1
+  ca
+  clear-output
+  setup-init-val
+
+  output-print "========================================="
+  output-print "EVACUATION MODEL - KRUI v7.2"
+  output-print "========================================="
+  output-print (word "Pejalan: " Persen_Pejalan "% | Motor: " Persen_Motor "% | Mobil: " (100 - Persen_Pejalan - Persen_Motor) "%")
+  output-print (word "Max speed mobil: " Kecepatan_Maks_Mobil " mph | 1 mobil=4 org, 1 motor=2 org")
+  output-print "Catatan v5: Pejalan kaki bergerak tanpa dipengaruhi kemacetan kendaraan."
+
+  ask patches [set pcolor white]
+
+  read-gis-files
+  load-network
+  load-shelters
+
+  output-print "Load 1/2 selesai. Lanjut READ (2/2)."
+end
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;;;;;;;;;;;;;;; LOAD 2/2 ;;;;;;;;;;;;
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+to load2
+  load-population
+  load-routes
+
+  output-print "========================================="
+  output-print "MODEL SIAP DIJALANKAN"
+  output-print (word "Total populasi : " count residents)
+  output-print (word "Shelter        : " count shelter_intersections)
+  output-print "Tekan GO untuk memulai simulasi."
+  output-print "========================================="
+
+  reset-ticks
+end
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;;;;;;;;;;; BREAK LINKS ;;;;;;;;;;;;;
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+to break-links
+  let mouse-is-down? mouse-down?
+  if mouse-clicked? and timer > 0.1 [
+    reset-timer
+    let lnk min-one-of roads [(mouse-xcor - mid-x) ^ 2 + (mouse-ycor - mid-y) ^ 2]
+    let ints sort [both-ends] of lnk
+    if is-link? road [who] of item 0 ints [who] of item 1 ints [
+      ask road [who] of item 0 ints [who] of item 1 ints [die]
+    ]
+    if is-link? road [who] of item 1 ints [who] of item 0 ints [
+      ask road [who] of item 1 ints [who] of item 0 ints [die]
+    ]
+    display
+  ]
+  set mouse-was-down? mouse-is-down?
+end
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;;;;;;;;;;;;;;;;; GO ;;;;;;;;;;;;;;;;
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+to go
+
+  ; Debug tick 0
+  if ticks = 0 [
+    output-print "========================================="
+    output-print "SIMULASI DIMULAI"
+    output-print (word "Residents    : " count residents)
+    output-print (word "Pejalan kaki : " count residents with [decision = 1])
+    output-print (word "Motor (org)  : " count residents with [decision = 3])
+    output-print (word "Mobil (org)  : " count residents with [decision = 2])
+    output-print (word "Est. unit motor: " int (count residents with [decision = 3] / 2))
+    output-print (word "Est. unit mobil: " int (count residents with [decision = 2] / 4))
+    output-print "========================================="
+  ]
+
+  ; Debug per 100 tick
+  if ticks mod 100 = 0 and ticks > 0 and debug_mode [
+    output-print (word "Tick " ticks
+      " | Evakuasi: " count turtles with [color = green]
+      " | Pejalan aktif: " count pedestrians with [not evacuated?]
+      " | Motor aktif: " count motorcycles with [not evacuated?]
+      " | Mobil aktif: " count cars with [not evacuated?])
+  ]
+
+  ; Stop: golden time 25 menit
+  if ticks * tick_to_sec >= golden_time_sec [
+    let evac_ppl ((count pedestrians  with [evacuated?])
+      + 2 * (count motorcycles with [evacuated?])
+      + 4 * (count cars        with [evacuated?]))
+    output-print "========================================="
+    output-print (word "SIMULASI SELESAI: " (golden_time_sec / 60) " menit golden time")
+    output-print (word "Total penduduk    : " total_people " orang")
+    output-print (word "Berhasil evakuasi : " evac_ppl " orang ("
+      precision evacuation_rate 2 "%)")
+    output-print (word "Belum terevakuasi : " (total_people - evac_ppl) " orang")
+    output-print (word "Tanpa rute (tidak terlayani): " unrouted_people " orang")
+    output-print (word "Masih di lapangan : "
+      count pedestrians with [not evacuated?] " pejalan, "
+      count motorcycles with [not evacuated?] " motor, "
+      count cars with [not evacuated?] " mobil (unit)")
+    output-print "========================================="
+    export-congestion-map
+    export-failed-agents
+    stop
+  ]
+
+  ; Stop: semua berhasil
+  if count residents = 0
+    and count pedestrians with [not evacuated?] = 0
+    and count motorcycles with [not evacuated?] = 0
+    and count cars with [not evacuated?] = 0 [
+    output-print "SEMUA BERHASIL EVAKUASI!"
+    output-print (word "Waktu: " precision (ticks * tick_to_sec / 60) 2 " menit")
+    export-congestion-map
+    export-failed-agents
+    stop
+  ]
+
+  ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+  ;; RESIDENTS → INTERSECTION
+  ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+  ask residents with [not moving? and miltime <= ticks] [
+    ifelse distance init_dest > 0.001 [
+      set heading towards init_dest
+      set moving? true
+    ][
+      move-to init_dest
+      set moving?  false
+      set reached? true
+      set current_int init_dest
+    ]
+  ]
+
+  ask residents with [moving?] [
+    ifelse distance init_dest < speed [fd distance init_dest][fd speed]
+    if distance init_dest < 0.005 [
+      move-to init_dest
+      set moving?  false
+      set reached? true
+      set current_int init_dest
+    ]
+  ]
+
+  ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+  ;; SPAWN PEDESTRIAN / MOTOR / MOBIL
+  ;; mobil : setiap 4 resident decision=2 -> 1 unit (occupants=4)
+  ;; motor : setiap 2 resident decision=3 -> 1 unit (occupants=2)
+  ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+  ask residents with [reached?] [
+    let spd  speed
+    let dcsn decision
+    let hx   home_x
+    let hy   home_y
+    let ix   [xcor] of current_int
+    let iy   [ycor] of current_int
+    let has_route (is-list? [evac-path] of current_int and not empty? [evac-path] of current_int)
+    if not has_route [
+      set unrouted_people unrouted_people + 1
+    ]
+
+    if dcsn = 1 [
+      ; Spawn pedestrian 1:1
+      ask current_int [
+        if is-list? evac-path and not empty? evac-path [
+          hatch-pedestrians 1 [
+            set size      2
+            set shape     "dot"
+            set color     blue
+            set current_int myself
+            set speed       spd
+            set evacuated?  false
+            set moving?     false
+            set path        [evac-path] of myself
+            set decision    1
+            set safe_zone   last path
+            set home_x      hx
+            set home_y      hy
+            st
+          ]
+        ]
+      ]
+    ]
+
+    if dcsn = 1 and not has_route [
+      set failed_log lput (list "pejalan" "tanpa_rute" hx hy ix iy) failed_log
+    ]
+
+    if dcsn = 3 [
+      ; Motor: setiap 2 orang spawn 1 unit motor
+      set moto_group_counter moto_group_counter + 1
+      set moto_pending lput (list hx hy ix iy) moto_pending
+      if moto_group_counter mod 2 = 0 [
+        let members moto_pending
+        ask current_int [
+          if is-list? evac-path and not empty? evac-path [
+            hatch-motorcycles 1 [
+              set size      2.5
+              set shape     "default"
+              set color     violet
+              set current_int myself
+              set evacuated?  false
+              set moving?     false
+              set path        [evac-path] of myself
+              set decision    3
+              set safe_zone   last path
+              set speed       (Kecepatan_Motor / fd_to_ftps)
+              set occupants   2
+              set member_homes members
+              st
+            ]
+          ]
+        ]
+        if not has_route [
+          foreach members [ m -> set failed_log lput (sentence (list "motor" "kelompok_tanpa_rute") m) failed_log ]
+        ]
+        set moto_pending []
+      ]
+    ]
+
+    if dcsn = 2 [
+      ; Mobil: setiap 4 orang spawn 1 unit mobil
+      set car_group_counter car_group_counter + 1
+      set car_pending lput (list hx hy ix iy) car_pending
+      if car_group_counter mod 4 = 0 [
+        let members car_pending
+        ask current_int [
+          if is-list? evac-path and not empty? evac-path [
+            hatch-cars 1 [
+              set size      3
+              set color     sky
+              set current_int myself
+              set evacuated?  false
+              set moving?     false
+              set path        [evac-path] of myself
+              set decision    2
+              set safe_zone   last path
+              set speed       0
+              set occupants   4
+              set member_homes members
+              st
+            ]
+          ]
+        ]
+        if not has_route [
+          foreach members [ m -> set failed_log lput (sentence (list "mobil" "kelompok_tanpa_rute") m) failed_log ]
+        ]
+        set car_pending []
+      ]
+    ]
+
+    die
+  ]
+
+  ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+  ;; PEDESTRIAN
+  ;; v5: Pejalan berjalan dengan kecepatan tetap (speed).
+  ;;     Tidak ada faktor kemacetan dari traffic kendaraan.
+  ;;     crowd tetap direkam di roads untuk keperluan export GIS.
+  ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+  ask pedestrians with [not evacuated?] [
+    if [who] of current_int = safe_zone [mark-evacuated]
+  ]
+
+  ask pedestrians with [not moving? and not empty? path and not evacuated?] [
+    set next_int intersection item 0 path
+    set path     remove-item 0 path
+    if distance next_int > 0.001 [
+      set heading towards next_int
+      set moving? true
+      ask road ([who] of current_int) ([who] of next_int) [set crowd crowd + 1]
+    ]
+  ]
+
+  ask pedestrians with [moving?] [
+    ; Pejalan bergerak dengan kecepatan tetap, tanpa pengaruh kemacetan kendaraan
+    ifelse speed > distance next_int [fd distance next_int][fd speed]
+    if distance next_int < 0.005 [
+      set moving? false
+      ask road ([who] of current_int) ([who] of next_int) [set crowd crowd - 1]
+      set current_int next_int
+      if [who] of current_int = safe_zone [mark-evacuated]
+    ]
+  ]
+
+  ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+  ;; CARS — GM car-following
+  ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+  ask cars with [not evacuated?] [
+    if [who] of current_int = safe_zone [mark-evacuated]
+  ]
+
+  ask cars with [not moving? and not empty? path and not evacuated?] [
+    set next_int intersection item 0 path
+    set path     remove-item 0 path
+    if distance next_int > 0.001 [
+      set heading towards next_int
+      set moving? true
+      ask road ([who] of current_int) ([who] of next_int) [set traffic traffic + 1]
+    ]
+  ]
+
+  ask cars with [moving?] [
+    move-gm
+    fd speed
+    if distance next_int < 0.005 [
+      set moving? false
+      ask road ([who] of current_int) ([who] of next_int) [set traffic traffic - 1]
+      set current_int next_int
+      if [who] of current_int = safe_zone [mark-evacuated]
+    ]
+  ]
+
+  ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+  ;; MOTORCYCLES
+  ;; Motor menyusuri jaringan lebih cepat tanpa car-following.
+  ;; Menyumbang kemacetan jalan 0.5x mobil (bobot_motor).
+  ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+  ask motorcycles with [not evacuated?] [
+    if [who] of current_int = safe_zone [mark-evacuated]
+  ]
+
+  ask motorcycles with [not moving? and not empty? path and not evacuated?] [
+    set next_int intersection item 0 path
+    set path     remove-item 0 path
+    if distance next_int > 0.001 [
+      set heading towards next_int
+      set moving? true
+      ask road ([who] of current_int) ([who] of next_int) [set traffic traffic + bobot_motor]
+    ]
+  ]
+
+  ask motorcycles with [moving?] [
+    ifelse speed > distance next_int [fd distance next_int][fd speed]
+    if distance next_int < 0.005 [
+      set moving? false
+      ask road ([who] of current_int) ([who] of next_int) [set traffic traffic - bobot_motor]
+      set current_int next_int
+      if [who] of current_int = safe_zone [mark-evacuated]
+    ]
+  ]
+
+  ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+  ;; UPDATE EVACUATION RATE
+  ;; Berbasis ORANG: pejalan(1) + motor(2/unit) + mobil(4/unit)
+  ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+  let ped_total  count pedestrians
+  let car_total  count cars
+  let moto_total count motorcycles
+  let ped_evac   count pedestrians with [evacuated?]
+  let car_evac   count cars        with [evacuated?]
+  let moto_evac  count motorcycles with [evacuated?]
+
+  ; Total orang = pejalan + penumpang motor + penumpang mobil
+  let total_people_now ped_total
+    + sum [occupants] of cars
+    + sum [occupants] of motorcycles
+  let evac_people  ped_evac
+    + sum [occupants] of cars        with [evacuated?]
+    + sum [occupants] of motorcycles with [evacuated?]
+
+  ifelse total_people_now > 0 [
+    set evacuation_rate evac_people / total_people * 100
+  ][
+    set evacuation_rate 0
+  ]
+
+  set evac_curve lput evac_people evac_curve
+
+  ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+  ;; UPDATE PLOTS
+  ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+  ; Plot: Evacuation Progress (per moda)
+  set-current-plot "Evacuation Progress"
+
+  set-current-plot-pen "total"
+  plot evacuation_rate
+
+  set-current-plot-pen "pedestrian"
+  ifelse ped_total > 0
+    [ plot ped_evac / ped_total * 100 ]
+    [ plot 0 ]
+
+  set-current-plot-pen "motorcycle"
+  ifelse moto_total > 0
+    [ plot moto_evac / moto_total * 100 ]
+    [ plot 0 ]
+
+  set-current-plot-pen "car"
+  ifelse car_total > 0
+    [ plot car_evac / car_total * 100 ]
+    [ plot 0 ]
+
+  ; Plot: Road Congestion (berbasis traffic kendaraan saja)
+  set-current-plot "Road Congestion"
+  if any? roads [
+    set current_congestion max [traffic] of roads
+    if current_congestion > peak_congestion [
+      set peak_congestion current_congestion
+    ]
+    plot current_congestion
+
+    ; Catat puncak traffic/crowd per-ruas (untuk export CSV ke GIS)
+    ask roads [
+      if traffic > traffic_max [ set traffic_max traffic ]
+      if crowd   > crowd_max   [ set crowd_max   crowd   ]
+    ]
+  ]
+
+  tick
+end
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; EVACUATION RATE PER MODA
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+to-report time-to-pct [p]
+  ; waktu (menit) saat p% dari total_people sudah terevakuasi; -1 jika tidak tercapai
+  let target total_people * p / 100
+  let idx position true (map [ c -> c >= target ] evac_curve)
+  ifelse idx = false [ report -1 ] [ report (idx + 1) * tick_to_sec / 60 ]
+end
+
+to-report pedestrian-evac-rate
+  ifelse count pedestrians > 0
+    [ report (count pedestrians with [evacuated?]) / (count pedestrians) * 100 ]
+    [ report 0 ]
+end
+
+to-report motorcycle-evac-rate
+  ifelse count motorcycles > 0
+    [ report (count motorcycles with [evacuated?]) / (count motorcycles) * 100 ]
+    [ report 0 ]
+end
+
+to-report car-evac-rate
+  ifelse count cars > 0
+    [ report (count cars with [evacuated?]) / (count cars) * 100 ]
+    [ report 0 ]
+end
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;;;;; EXPORT JIWA YANG GAGAL ;;;;;;;;;
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+to-report world-x [px]
+  report precision (min_lon + (px - min-pxcor) * patch_to_meter) 2
+end
+
+to-report world-y [py]
+  report precision (min_lat + (py - min-pycor) * patch_to_meter) 2
+end
+
+to export-failed-agents
+  ;; Satu baris = satu JIWA yang belum terevakuasi saat simulasi berhenti.
+  ;; Kolom home_x/home_y = lokasi rumah; akhir_x/akhir_y = posisi terakhir.
+  ;; Koordinat dunia nyata memakai sistem koordinat road_network.prj (sama dengan export-congestion-map).
+  ;; v7.2: aktif otomatis pada run pertama (behaviorspace-run-number <= 1, termasuk run manual = 0),
+  ;;       atau bila export_failed? = true. Run ke-2 dst tidak menulis agar file tidak membengkak.
+  if not (export_failed? or behaviorspace-run-number <= 1) [ stop ]
+  let output_folder "output/failed/"
+  let scenario_tag (word "ped" Persen_Pejalan "_moto" Persen_Motor "_tau" Tunda_Awal_Pejalan)
+  let filename (word output_folder "failed_agents_krui_" scenario_tag "_run" behaviorspace-run-number ".csv")
+  ; cadangan: folder congestion (pasti ada bila ekspor kemacetan sudah jalan)
+  let filename2 (word "output/congestion/failed_agents_krui_" scenario_tag "_run" behaviorspace-run-number ".csv")
+  let rows []
+
+  ; 1) yang sudah dicatat saat berjalan (tanpa rute / kelompok kendaraan gagal)
+  foreach failed_log [ r -> set rows lput r rows ]
+
+  ; 2) penduduk yang belum sampai ke persimpangan
+  ask residents [
+    let stat "belum_bergerak"
+    if moving? [ set stat "jalan_ke_persimpangan" ]
+    set rows lput (list "penduduk" stat home_x home_y xcor ycor) rows
+  ]
+
+  ; 3) anggota kelompok kendaraan yang belum lengkap
+  foreach car_pending  [ m -> set rows lput (sentence (list "mobil" "menunggu_kelompok") m) rows ]
+  foreach moto_pending [ m -> set rows lput (sentence (list "motor" "menunggu_kelompok") m) rows ]
+
+  ; 4) agen di jalan yang belum sampai shelter
+  ask pedestrians with [not evacuated?] [
+    set rows lput (list "pejalan" "di_jalan" home_x home_y xcor ycor) rows
+  ]
+  ask motorcycles with [not evacuated?] [
+    foreach member_homes [ m -> set rows lput (list "motor" "di_jalan" (item 0 m) (item 1 m) xcor ycor) rows ]
+  ]
+  ask cars with [not evacuated?] [
+    foreach member_homes [ m -> set rows lput (list "mobil" "di_jalan" (item 0 m) (item 1 m) xcor ycor) rows ]
+  ]
+
+  let evac_ppl (count pedestrians with [evacuated?]
+    + 2 * count motorcycles with [evacuated?]
+    + 4 * count cars with [evacuated?])
+  let expected (total_people - evac_ppl)
+
+  carefully [
+    write-failed-csv filename rows scenario_tag
+    output-print (word "OK: " length rows " jiwa gagal tersimpan di " filename)
+    output-print (word "Cek rekonsiliasi: total - terevakuasi = " expected " | baris CSV = " length rows)
+  ] [
+    carefully [
+      write-failed-csv filename2 rows scenario_tag
+      output-print (word "OK (folder cadangan): " length rows " jiwa gagal tersimpan di " filename2)
+      output-print (word "Cek rekonsiliasi: total - terevakuasi = " expected " | baris CSV = " length rows)
+    ] [
+      output-print (word "GAGAL simpan failed agents: " error-message)
+    ]
+  ]
+end
+
+to write-failed-csv [fname rows scenario_tag]
+  if file-exists? fname [ file-delete fname ]
+  file-open fname
+  file-print "run,skenario,tunda_awal_menit,moda,status,home_x,home_y,akhir_x,akhir_y"
+  foreach rows [ r ->
+    file-print (word behaviorspace-run-number "," scenario_tag "," Tunda_Awal_Pejalan ","
+      item 0 r "," item 1 r ","
+      world-x (item 2 r) "," world-y (item 3 r) ","
+      world-x (item 4 r) "," world-y (item 5 r))
+  ]
+  file-close
+end
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;;;; EXPORT CONGESTION MAP ;;;;;;;;;;;
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+to export-congestion-map
+  ;; Menyimpan traffic_max/crowd_max per ruas jalan + koordinat dunia nyata
+  ;; agar bisa diimpor ke ArcGIS Pro sebagai titik XY untuk analisis spasial kemacetan.
+  ;;
+  ;; Catatan v5: traffic_max = puncak kendaraan (mobil + bobot motor).
+  ;;             crowd_max   = puncak pejalan kaki (tetap direkam untuk referensi GIS,
+  ;;                           meski tidak lagi mempengaruhi kecepatan pejalan).
+  ;;
+  ;; Folder relatif terhadap lokasi file .nlogox (folder harus sudah ada).
+  let output_folder "output/congestion/"
+
+  let scenario_tag (word "ped" Persen_Pejalan "_moto" Persen_Motor "_tau" Tunda_Awal_Pejalan)
+  let filename (word output_folder "congestion_map_krui_" scenario_tag "_run" behaviorspace-run-number ".csv")
+
+  carefully [
+    if file-exists? filename [ file-delete filename ]
+    file-open filename
+    file-print "road_id,world_x,world_y,traffic_max,crowd_max"
+    ask roads [
+      let wx (min_lon + (mid-x - min-pxcor) * patch_to_meter)
+      let wy (min_lat + (mid-y - min-pycor) * patch_to_meter)
+      let road_id (word ([who] of end1) "_" ([who] of end2))
+      file-print (word road_id "," wx "," wy "," traffic_max "," crowd_max)
+    ]
+    file-close
+    output-print (word "OK: congestion map tersimpan di " filename)
+  ] [
+    output-print (word "GAGAL simpan congestion map: " error-message)
+  ]
+end
+]]></code>
+  <widgets>
+    <view x="780" wrappingAllowedX="true" y="20" frameRate="30.0" minPycor="-100" height="580" showTickCounter="true" patchSize="2.0" fontSize="10" wrappingAllowedY="true" width="580" tickCounterLabel="ticks" maxPycor="100" updateMode="0" maxPxcor="100" minPxcor="-100"></view>
+    <monitor x="1459" precision="1" y="10" height="61" fontSize="11" width="100" display="time (min)">ticks / 60</monitor>
+    <monitor x="1459" precision="0" y="85" height="61" fontSize="11" width="100" display="Terevakuasi (org)">(count pedestrians with [evacuated?]) + 2 * (count motorcycles with [evacuated?]) + 4 * (count cars with [evacuated?])</monitor>
+    <monitor x="1459" precision="0" y="160" height="61" fontSize="11" width="100" display="Belum Evak (org)">total_people - ((count pedestrians with [evacuated?]) + 2 * (count motorcycles with [evacuated?]) + 4 * (count cars with [evacuated?]))</monitor>
+    <monitor x="1575" precision="2" y="10" height="61" units="%" fontSize="11" width="100" display="Evacuation Rate (%)">evacuation_rate</monitor>
+    <monitor x="1575" precision="0" y="85" height="61" fontSize="11" width="100" display="Total Pop (org)">total_people</monitor>
+    <monitor x="1575" precision="0" y="160" height="61" fontSize="11" width="100" display="Pedestrians">count pedestrians</monitor>
+    <output x="780" y="629" height="100" fontSize="12" width="585"></output>
+    <monitor x="1695" precision="0" y="10" height="61" fontSize="11" width="100" display="Cars">count cars</monitor>
+    <plot x="1459" autoPlotX="true" yMax="100.0" autoPlotY="true" yAxis="percentage (%)" y="231" xMin="0.0" height="176" legend="false" xMax="60.0" yMin="0.0" width="400" xAxis="time (min)" display="Evacuation Progress">
+      <setup></setup>
+      <update></update>
+      <pen interval="1.0" mode="0" display="total" color="-10899396" legend="true">
+        <setup>plotxy (ticks / 60) evacuation_rate</setup>
+        <update></update>
+      </pen>
+      <pen interval="1.0" mode="0" display="pedestrian" color="-955883" legend="true">
+        <setup></setup>
+        <update></update>
+      </pen>
+      <pen interval="1.0" mode="0" display="motorcycle" color="-8630108" legend="true">
+        <setup></setup>
+        <update></update>
+      </pen>
+      <pen interval="1.0" mode="0" display="car" color="-13345367" legend="true">
+        <setup></setup>
+        <update></update>
+      </pen>
+    </plot>
+    <plot x="1459" autoPlotX="false" yMax="10.0" autoPlotY="false" yAxis="Count" y="420" xMin="0.0" height="176" legend="false" xMax="40.0" yMin="0.0" width="405" xAxis="Time (min)" display="Evacuation Time Histogram">
+      <setup></setup>
+      <update>set-plot-x-range 0 40
+set-histogram-num-bars 40</update>
+      <pen interval="1.0" mode="1" display="Histogram" color="-7500403" legend="true">
+        <setup></setup>
+        <update>histogram ev_times</update>
+      </pen>
+      <pen interval="1.0" mode="0" display="Mean" color="-10899396" legend="true">
+        <setup></setup>
+        <update>if not empty? ev_times [
+  plot-pen-reset
+  plotxy mean ev_times plot-y-min
+  plot-pen-down
+  plotxy mean ev_times plot-y-max
+]</update>
+      </pen>
+      <pen interval="1.0" mode="0" display="Median" color="-2674135" legend="true">
+        <setup></setup>
+        <update>if not empty? ev_times [
+  plot-pen-reset
+  plotxy median ev_times plot-y-min
+  plot-pen-down
+  plotxy median ev_times plot-y-max
+]</update>
+      </pen>
+    </plot>
+    <switch x="1695" y="89" height="40" on="false" variable="immediate_evacuation" width="110" display="immediate_evacuation"></switch>
+    <slider x="125" step="1" y="25" max="100" width="251" display="Persen_Pejalan" height="50" min="0" direction="Horizontal" default="40.0" variable="Persen_Pejalan" units="%"></slider>
+    <slider x="125" step="0.1" y="89" max="6" width="251" display="Kecepatan_Pejalan" height="50" min="2" direction="Horizontal" default="4.0" variable="Kecepatan_Pejalan" units="ft/s"></slider>
+    <slider x="125" step="0.05" y="150" max="2" width="251" display="Variasi_Kecepatan_Pejalan" height="50" min="0.1" direction="Horizontal" default="0.65" variable="Variasi_Kecepatan_Pejalan" units="ft/s"></slider>
+    <slider x="130" step="0.01" y="215" max="0.2" width="251" display="Sensitivitas_Mobil" height="50" min="0.05" direction="Horizontal" default="0.14" variable="Sensitivitas_Mobil" units="mi2/hr"></slider>
+    <slider x="130" step="1" y="270" max="30" width="251" display="Tunda_Awal_Kendaraan" height="50" min="0" direction="Horizontal" default="5.0" variable="Tunda_Awal_Kendaraan" units="min"></slider>
+    <slider x="130" step="0.05" y="335" max="5" width="251" display="Sebaran_Tunda_Kendaraan" height="50" min="0.5" direction="Horizontal" default="1.0" variable="Sebaran_Tunda_Kendaraan"></slider>
+    <button x="665" y="140" height="55" disableUntilTicks="false" forever="false" kind="Observer" width="85" display="READ (1/2)">load1
+output-print "READ (1/2) DONE!"
+beep</button>
+    <button x="665" y="200" height="55" disableUntilTicks="false" forever="false" kind="Observer" width="85" display="Read (2/2)">load2
+output-print "READ (2/2) DONE!"
+beep</button>
+    <button x="665" y="265" height="55" disableUntilTicks="false" forever="true" kind="Observer" width="85" display="GO">go</button>
+    <button x="665" y="80" height="56" disableUntilTicks="false" forever="false" kind="Observer" width="85" display="Initialize">setup-init-val</button>
+    <slider x="390" step="1" y="25" max="100" width="251" display="Persen_Motor" height="50" min="0" direction="Horizontal" default="40.0" variable="Persen_Motor" units="%"></slider>
+    <slider x="390" step="5" y="89" max="60" width="251" display="Kecepatan_Maks_Mobil" height="50" min="15" direction="Horizontal" default="20.0" variable="Kecepatan_Maks_Mobil" units="mph"></slider>
+    <slider x="390" step="0.5" y="150" max="10" width="251" display="Akselerasi_Mobil" height="50" min="1" direction="Horizontal" default="5.0" variable="Akselerasi_Mobil" units="ft/s2"></slider>
+    <slider x="390" step="1" y="210" max="30" width="251" display="Tunda_Awal_Pejalan" height="50" min="0" direction="Horizontal" default="5.0" variable="Tunda_Awal_Pejalan" units="min"></slider>
+    <slider x="390" step="0.05" y="270" max="5" width="251" display="Sebaran_Tunda_Pejalan" height="50" min="0.5" direction="Horizontal" default="1.0" variable="Sebaran_Tunda_Pejalan"></slider>
+    <slider x="390" step="1" y="330" max="45" width="251" display="Kecepatan_Motor" height="50" min="5" direction="Horizontal" default="25.0" variable="Kecepatan_Motor" units="ft/s"></slider>
+    <plot x="135" autoPlotX="true" yMax="0.0" autoPlotY="true" yAxis="Vehicles on road" y="580" xMin="0.0" height="176" legend="false" xMax="60.0" yMin="0.0" width="515" xAxis="time (min)" display="Road Congestion">
+      <setup></setup>
+      <update></update>
+      <pen interval="1.0" mode="0" display="car" color="-2674135" legend="true">
+        <setup></setup>
+        <update></update>
+      </pen>
+    </plot>
+    <button x="665" y="25" height="50" disableUntilTicks="false" forever="true" kind="Observer" width="85" display="Break Links">break-links</button>
+    <monitor x="1459" precision="0" y="610" height="61" fontSize="11" width="100" display="Motorcycles">count motorcycles</monitor>
+    <monitor x="1575" precision="0" y="610" height="61" fontSize="11" width="100" display="Moto Occupants">count motorcycles * 2</monitor>
+    <monitor x="1690" precision="0" y="610" height="61" fontSize="11" width="100" display="Mobil %">100 - Persen_Pejalan - Persen_Motor</monitor>
+    <monitor x="1515" precision="0" y="689" height="61" fontSize="11" width="100" display="Car Units">count cars</monitor>
+    <monitor x="1635" precision="0" y="689" height="61" fontSize="11" width="100" display="Car Occupants">count cars * 4</monitor>
+    <monitor x="1459" precision="1" y="758" height="61" units="%" fontSize="11" width="100" display="Evac Rate Pejalan">pedestrian-evac-rate</monitor>
+    <monitor x="1575" precision="1" y="758" height="61" units="%" fontSize="11" width="100" display="Evac Rate Motor">motorcycle-evac-rate</monitor>
+    <monitor x="1690" precision="1" y="758" height="61" units="%" fontSize="11" width="100" display="Evac Rate Mobil">car-evac-rate</monitor>
+  </widgets>
+  <info>## WHAT IS IT?
+
+(a general understanding of what the model is trying to show or explain)
+
+## HOW IT WORKS
+
+(what rules the agents use to create the overall behavior of the model)
+
+## HOW TO USE IT
+
+(how to use the model, including a description of each of the items in the Interface tab)
+
+## THINGS TO NOTICE
+
+(suggested things for the user to notice while running the model)
+
+## THINGS TO TRY
+
+(suggested things for the user to try to do (move sliders, switches, etc.) with the model)
+
+## EXTENDING THE MODEL
+
+(suggested things to add or change in the Code tab to make the model more complicated, detailed, accurate, etc.)
+
+## NETLOGO FEATURES
+
+(interesting or unusual features of NetLogo that the model uses, particularly in the Code tab; or where workarounds were needed for missing features)
+
+## RELATED MODELS
+
+(models in the NetLogo Models Library and elsewhere which are of related interest)
+
+## CREDITS AND REFERENCES
+
+(a reference to the model's URL on the web if it has one, as well as any other necessary credits, citations, and links)
+</info>
+  <turtleShapes>
+    <shape name="default" rotatable="true" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="5"></point>
+        <point x="40" y="250"></point>
+        <point x="150" y="205"></point>
+        <point x="260" y="250"></point>
+      </polygon>
+    </shape>
+    <shape name="airplane" rotatable="true" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="0"></point>
+        <point x="135" y="15"></point>
+        <point x="120" y="60"></point>
+        <point x="120" y="105"></point>
+        <point x="15" y="165"></point>
+        <point x="15" y="195"></point>
+        <point x="120" y="180"></point>
+        <point x="135" y="240"></point>
+        <point x="105" y="270"></point>
+        <point x="120" y="285"></point>
+        <point x="150" y="270"></point>
+        <point x="180" y="285"></point>
+        <point x="210" y="270"></point>
+        <point x="165" y="240"></point>
+        <point x="180" y="180"></point>
+        <point x="285" y="195"></point>
+        <point x="285" y="165"></point>
+        <point x="180" y="105"></point>
+        <point x="180" y="60"></point>
+        <point x="165" y="15"></point>
+      </polygon>
+    </shape>
+    <shape name="arrow" rotatable="true" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="0"></point>
+        <point x="0" y="150"></point>
+        <point x="105" y="150"></point>
+        <point x="105" y="293"></point>
+        <point x="195" y="293"></point>
+        <point x="195" y="150"></point>
+        <point x="300" y="150"></point>
+      </polygon>
+    </shape>
+    <shape name="box" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="285"></point>
+        <point x="285" y="225"></point>
+        <point x="285" y="75"></point>
+        <point x="150" y="135"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="135"></point>
+        <point x="15" y="75"></point>
+        <point x="150" y="15"></point>
+        <point x="285" y="75"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="15" y="75"></point>
+        <point x="15" y="225"></point>
+        <point x="150" y="285"></point>
+        <point x="150" y="135"></point>
+      </polygon>
+      <line endX="150" startY="285" marked="false" color="255" endY="135" startX="150"></line>
+      <line endX="15" startY="135" marked="false" color="255" endY="75" startX="150"></line>
+      <line endX="285" startY="135" marked="false" color="255" endY="75" startX="150"></line>
+    </shape>
+    <shape name="bug" rotatable="true" editableColorIndex="0">
+      <circle x="96" y="182" marked="true" color="-1920102913" diameter="108" filled="true"></circle>
+      <circle x="110" y="127" marked="true" color="-1920102913" diameter="80" filled="true"></circle>
+      <circle x="110" y="75" marked="true" color="-1920102913" diameter="80" filled="true"></circle>
+      <line endX="80" startY="100" marked="true" color="-1920102913" endY="30" startX="150"></line>
+      <line endX="220" startY="100" marked="true" color="-1920102913" endY="30" startX="150"></line>
+    </shape>
+    <shape name="butterfly" rotatable="true" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="165"></point>
+        <point x="209" y="199"></point>
+        <point x="225" y="225"></point>
+        <point x="225" y="255"></point>
+        <point x="195" y="270"></point>
+        <point x="165" y="255"></point>
+        <point x="150" y="240"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="165"></point>
+        <point x="89" y="198"></point>
+        <point x="75" y="225"></point>
+        <point x="75" y="255"></point>
+        <point x="105" y="270"></point>
+        <point x="135" y="255"></point>
+        <point x="150" y="240"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="139" y="148"></point>
+        <point x="100" y="105"></point>
+        <point x="55" y="90"></point>
+        <point x="25" y="90"></point>
+        <point x="10" y="105"></point>
+        <point x="10" y="135"></point>
+        <point x="25" y="180"></point>
+        <point x="40" y="195"></point>
+        <point x="85" y="194"></point>
+        <point x="139" y="163"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="162" y="150"></point>
+        <point x="200" y="105"></point>
+        <point x="245" y="90"></point>
+        <point x="275" y="90"></point>
+        <point x="290" y="105"></point>
+        <point x="290" y="135"></point>
+        <point x="275" y="180"></point>
+        <point x="260" y="195"></point>
+        <point x="215" y="195"></point>
+        <point x="162" y="165"></point>
+      </polygon>
+      <polygon color="255" filled="true" marked="false">
+        <point x="150" y="255"></point>
+        <point x="135" y="225"></point>
+        <point x="120" y="150"></point>
+        <point x="135" y="120"></point>
+        <point x="150" y="105"></point>
+        <point x="165" y="120"></point>
+        <point x="180" y="150"></point>
+        <point x="165" y="225"></point>
+      </polygon>
+      <circle x="135" y="90" marked="false" color="255" diameter="30" filled="true"></circle>
+      <line endX="195" startY="105" marked="false" color="255" endY="60" startX="150"></line>
+      <line endX="105" startY="105" marked="false" color="255" endY="60" startX="150"></line>
+    </shape>
+    <shape name="car" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="300" y="180"></point>
+        <point x="279" y="164"></point>
+        <point x="261" y="144"></point>
+        <point x="240" y="135"></point>
+        <point x="226" y="132"></point>
+        <point x="213" y="106"></point>
+        <point x="203" y="84"></point>
+        <point x="185" y="63"></point>
+        <point x="159" y="50"></point>
+        <point x="135" y="50"></point>
+        <point x="75" y="60"></point>
+        <point x="0" y="150"></point>
+        <point x="0" y="165"></point>
+        <point x="0" y="225"></point>
+        <point x="300" y="225"></point>
+        <point x="300" y="180"></point>
+      </polygon>
+      <circle x="180" y="180" marked="false" color="255" diameter="90" filled="true"></circle>
+      <circle x="30" y="180" marked="false" color="255" diameter="90" filled="true"></circle>
+      <polygon color="255" filled="true" marked="false">
+        <point x="162" y="80"></point>
+        <point x="132" y="78"></point>
+        <point x="134" y="135"></point>
+        <point x="209" y="135"></point>
+        <point x="194" y="105"></point>
+        <point x="189" y="96"></point>
+        <point x="180" y="89"></point>
+      </polygon>
+      <circle x="47" y="195" marked="true" color="-1920102913" diameter="58" filled="true"></circle>
+      <circle x="195" y="195" marked="true" color="-1920102913" diameter="58" filled="true"></circle>
+    </shape>
+    <shape name="circle" rotatable="false" editableColorIndex="0">
+      <circle x="0" y="0" marked="true" color="-1920102913" diameter="300" filled="true"></circle>
+    </shape>
+    <shape name="circle 2" rotatable="false" editableColorIndex="0">
+      <circle x="0" y="0" marked="true" color="-1920102913" diameter="300" filled="true"></circle>
+      <circle x="30" y="30" marked="false" color="255" diameter="240" filled="true"></circle>
+    </shape>
+    <shape name="cow" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="200" y="193"></point>
+        <point x="197" y="249"></point>
+        <point x="179" y="249"></point>
+        <point x="177" y="196"></point>
+        <point x="166" y="187"></point>
+        <point x="140" y="189"></point>
+        <point x="93" y="191"></point>
+        <point x="78" y="179"></point>
+        <point x="72" y="211"></point>
+        <point x="49" y="209"></point>
+        <point x="48" y="181"></point>
+        <point x="37" y="149"></point>
+        <point x="25" y="120"></point>
+        <point x="25" y="89"></point>
+        <point x="45" y="72"></point>
+        <point x="103" y="84"></point>
+        <point x="179" y="75"></point>
+        <point x="198" y="76"></point>
+        <point x="252" y="64"></point>
+        <point x="272" y="81"></point>
+        <point x="293" y="103"></point>
+        <point x="285" y="121"></point>
+        <point x="255" y="121"></point>
+        <point x="242" y="118"></point>
+        <point x="224" y="167"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="73" y="210"></point>
+        <point x="86" y="251"></point>
+        <point x="62" y="249"></point>
+        <point x="48" y="208"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="25" y="114"></point>
+        <point x="16" y="195"></point>
+        <point x="9" y="204"></point>
+        <point x="23" y="213"></point>
+        <point x="25" y="200"></point>
+        <point x="39" y="123"></point>
+      </polygon>
+    </shape>
+    <shape name="cylinder" rotatable="false" editableColorIndex="0">
+      <circle x="0" y="0" marked="true" color="-1920102913" diameter="300" filled="true"></circle>
+    </shape>
+    <shape name="dot" rotatable="false" editableColorIndex="0">
+      <circle x="90" y="90" marked="true" color="-1920102913" diameter="120" filled="true"></circle>
+    </shape>
+    <shape name="face happy" rotatable="false" editableColorIndex="0">
+      <circle x="8" y="8" marked="true" color="-1920102913" diameter="285" filled="true"></circle>
+      <circle x="60" y="75" marked="false" color="255" diameter="60" filled="true"></circle>
+      <circle x="180" y="75" marked="false" color="255" diameter="60" filled="true"></circle>
+      <polygon color="255" filled="true" marked="false">
+        <point x="150" y="255"></point>
+        <point x="90" y="239"></point>
+        <point x="62" y="213"></point>
+        <point x="47" y="191"></point>
+        <point x="67" y="179"></point>
+        <point x="90" y="203"></point>
+        <point x="109" y="218"></point>
+        <point x="150" y="225"></point>
+        <point x="192" y="218"></point>
+        <point x="210" y="203"></point>
+        <point x="227" y="181"></point>
+        <point x="251" y="194"></point>
+        <point x="236" y="217"></point>
+        <point x="212" y="240"></point>
+      </polygon>
+    </shape>
+    <shape name="face neutral" rotatable="false" editableColorIndex="0">
+      <circle x="8" y="7" marked="true" color="-1920102913" diameter="285" filled="true"></circle>
+      <circle x="60" y="75" marked="false" color="255" diameter="60" filled="true"></circle>
+      <circle x="180" y="75" marked="false" color="255" diameter="60" filled="true"></circle>
+      <rectangle endX="240" startY="195" marked="false" color="255" endY="225" startX="60" filled="true"></rectangle>
+    </shape>
+    <shape name="face sad" rotatable="false" editableColorIndex="0">
+      <circle x="8" y="8" marked="true" color="-1920102913" diameter="285" filled="true"></circle>
+      <circle x="60" y="75" marked="false" color="255" diameter="60" filled="true"></circle>
+      <circle x="180" y="75" marked="false" color="255" diameter="60" filled="true"></circle>
+      <polygon color="255" filled="true" marked="false">
+        <point x="150" y="168"></point>
+        <point x="90" y="184"></point>
+        <point x="62" y="210"></point>
+        <point x="47" y="232"></point>
+        <point x="67" y="244"></point>
+        <point x="90" y="220"></point>
+        <point x="109" y="205"></point>
+        <point x="150" y="198"></point>
+        <point x="192" y="205"></point>
+        <point x="210" y="220"></point>
+        <point x="227" y="242"></point>
+        <point x="251" y="229"></point>
+        <point x="236" y="206"></point>
+        <point x="212" y="183"></point>
+      </polygon>
+    </shape>
+    <shape name="fish" rotatable="false" editableColorIndex="0">
+      <polygon color="-1" filled="true" marked="false">
+        <point x="44" y="131"></point>
+        <point x="21" y="87"></point>
+        <point x="15" y="86"></point>
+        <point x="0" y="120"></point>
+        <point x="15" y="150"></point>
+        <point x="0" y="180"></point>
+        <point x="13" y="214"></point>
+        <point x="20" y="212"></point>
+        <point x="45" y="166"></point>
+      </polygon>
+      <polygon color="-1" filled="true" marked="false">
+        <point x="135" y="195"></point>
+        <point x="119" y="235"></point>
+        <point x="95" y="218"></point>
+        <point x="76" y="210"></point>
+        <point x="46" y="204"></point>
+        <point x="60" y="165"></point>
+      </polygon>
+      <polygon color="-1" filled="true" marked="false">
+        <point x="75" y="45"></point>
+        <point x="83" y="77"></point>
+        <point x="71" y="103"></point>
+        <point x="86" y="114"></point>
+        <point x="166" y="78"></point>
+        <point x="135" y="60"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="30" y="136"></point>
+        <point x="151" y="77"></point>
+        <point x="226" y="81"></point>
+        <point x="280" y="119"></point>
+        <point x="292" y="146"></point>
+        <point x="292" y="160"></point>
+        <point x="287" y="170"></point>
+        <point x="270" y="195"></point>
+        <point x="195" y="210"></point>
+        <point x="151" y="212"></point>
+        <point x="30" y="166"></point>
+      </polygon>
+      <circle x="215" y="106" marked="false" color="255" diameter="30" filled="true"></circle>
+    </shape>
+    <shape name="flag" rotatable="false" editableColorIndex="0">
+      <rectangle endX="75" startY="15" marked="true" color="-1920102913" endY="300" startX="60" filled="true"></rectangle>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="90" y="150"></point>
+        <point x="270" y="90"></point>
+        <point x="90" y="30"></point>
+      </polygon>
+      <line endX="90" startY="135" marked="true" color="-1920102913" endY="135" startX="75"></line>
+      <line endX="90" startY="45" marked="true" color="-1920102913" endY="45" startX="75"></line>
+    </shape>
+    <shape name="flower" rotatable="false" editableColorIndex="0">
+      <polygon color="1504722175" filled="true" marked="false">
+        <point x="135" y="120"></point>
+        <point x="165" y="165"></point>
+        <point x="180" y="210"></point>
+        <point x="180" y="240"></point>
+        <point x="150" y="300"></point>
+        <point x="165" y="300"></point>
+        <point x="195" y="240"></point>
+        <point x="195" y="195"></point>
+        <point x="165" y="135"></point>
+      </polygon>
+      <circle x="85" y="132" marked="true" color="-1920102913" diameter="38" filled="true"></circle>
+      <circle x="130" y="147" marked="true" color="-1920102913" diameter="38" filled="true"></circle>
+      <circle x="192" y="85" marked="true" color="-1920102913" diameter="38" filled="true"></circle>
+      <circle x="85" y="40" marked="true" color="-1920102913" diameter="38" filled="true"></circle>
+      <circle x="177" y="40" marked="true" color="-1920102913" diameter="38" filled="true"></circle>
+      <circle x="177" y="132" marked="true" color="-1920102913" diameter="38" filled="true"></circle>
+      <circle x="70" y="85" marked="true" color="-1920102913" diameter="38" filled="true"></circle>
+      <circle x="130" y="25" marked="true" color="-1920102913" diameter="38" filled="true"></circle>
+      <circle x="96" y="51" marked="true" color="-1920102913" diameter="108" filled="true"></circle>
+      <circle x="113" y="68" marked="false" color="255" diameter="74" filled="true"></circle>
+      <polygon color="1504722175" filled="true" marked="false">
+        <point x="189" y="233"></point>
+        <point x="219" y="188"></point>
+        <point x="249" y="173"></point>
+        <point x="279" y="188"></point>
+        <point x="234" y="218"></point>
+      </polygon>
+      <polygon color="1504722175" filled="true" marked="false">
+        <point x="180" y="255"></point>
+        <point x="150" y="210"></point>
+        <point x="105" y="210"></point>
+        <point x="75" y="240"></point>
+        <point x="135" y="240"></point>
+      </polygon>
+    </shape>
+    <shape name="house" rotatable="false" editableColorIndex="0">
+      <rectangle endX="255" startY="120" marked="true" color="-1920102913" endY="285" startX="45" filled="true"></rectangle>
+      <rectangle endX="180" startY="210" marked="false" color="255" endY="285" startX="120" filled="true"></rectangle>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="15" y="120"></point>
+        <point x="150" y="15"></point>
+        <point x="285" y="120"></point>
+      </polygon>
+      <line endX="270" startY="120" marked="false" color="255" endY="120" startX="30"></line>
+    </shape>
+    <shape name="leaf" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="210"></point>
+        <point x="135" y="195"></point>
+        <point x="120" y="210"></point>
+        <point x="60" y="210"></point>
+        <point x="30" y="195"></point>
+        <point x="60" y="180"></point>
+        <point x="60" y="165"></point>
+        <point x="15" y="135"></point>
+        <point x="30" y="120"></point>
+        <point x="15" y="105"></point>
+        <point x="40" y="104"></point>
+        <point x="45" y="90"></point>
+        <point x="60" y="90"></point>
+        <point x="90" y="105"></point>
+        <point x="105" y="120"></point>
+        <point x="120" y="120"></point>
+        <point x="105" y="60"></point>
+        <point x="120" y="60"></point>
+        <point x="135" y="30"></point>
+        <point x="150" y="15"></point>
+        <point x="165" y="30"></point>
+        <point x="180" y="60"></point>
+        <point x="195" y="60"></point>
+        <point x="180" y="120"></point>
+        <point x="195" y="120"></point>
+        <point x="210" y="105"></point>
+        <point x="240" y="90"></point>
+        <point x="255" y="90"></point>
+        <point x="263" y="104"></point>
+        <point x="285" y="105"></point>
+        <point x="270" y="120"></point>
+        <point x="285" y="135"></point>
+        <point x="240" y="165"></point>
+        <point x="240" y="180"></point>
+        <point x="270" y="195"></point>
+        <point x="240" y="210"></point>
+        <point x="180" y="210"></point>
+        <point x="165" y="195"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="135" y="195"></point>
+        <point x="135" y="240"></point>
+        <point x="120" y="255"></point>
+        <point x="105" y="255"></point>
+        <point x="105" y="285"></point>
+        <point x="135" y="285"></point>
+        <point x="165" y="240"></point>
+        <point x="165" y="195"></point>
+      </polygon>
+    </shape>
+    <shape name="line" rotatable="true" editableColorIndex="0">
+      <line endX="150" startY="0" marked="true" color="-1920102913" endY="300" startX="150"></line>
+    </shape>
+    <shape name="line half" rotatable="true" editableColorIndex="0">
+      <line endX="150" startY="0" marked="true" color="-1920102913" endY="150" startX="150"></line>
+    </shape>
+    <shape name="pentagon" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="15"></point>
+        <point x="15" y="120"></point>
+        <point x="60" y="285"></point>
+        <point x="240" y="285"></point>
+        <point x="285" y="120"></point>
+      </polygon>
+    </shape>
+    <shape name="person" rotatable="false" editableColorIndex="0">
+      <circle x="110" y="5" marked="true" color="-1920102913" diameter="80" filled="true"></circle>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="105" y="90"></point>
+        <point x="120" y="195"></point>
+        <point x="90" y="285"></point>
+        <point x="105" y="300"></point>
+        <point x="135" y="300"></point>
+        <point x="150" y="225"></point>
+        <point x="165" y="300"></point>
+        <point x="195" y="300"></point>
+        <point x="210" y="285"></point>
+        <point x="180" y="195"></point>
+        <point x="195" y="90"></point>
+      </polygon>
+      <rectangle endX="172" startY="79" marked="true" color="-1920102913" endY="94" startX="127" filled="true"></rectangle>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="195" y="90"></point>
+        <point x="240" y="150"></point>
+        <point x="225" y="180"></point>
+        <point x="165" y="105"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="105" y="90"></point>
+        <point x="60" y="150"></point>
+        <point x="75" y="180"></point>
+        <point x="135" y="105"></point>
+      </polygon>
+    </shape>
+    <shape name="plant" rotatable="false" editableColorIndex="0">
+      <rectangle endX="165" startY="90" marked="true" color="-1920102913" endY="300" startX="135" filled="true"></rectangle>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="135" y="255"></point>
+        <point x="90" y="210"></point>
+        <point x="45" y="195"></point>
+        <point x="75" y="255"></point>
+        <point x="135" y="285"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="165" y="255"></point>
+        <point x="210" y="210"></point>
+        <point x="255" y="195"></point>
+        <point x="225" y="255"></point>
+        <point x="165" y="285"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="135" y="180"></point>
+        <point x="90" y="135"></point>
+        <point x="45" y="120"></point>
+        <point x="75" y="180"></point>
+        <point x="135" y="210"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="165" y="180"></point>
+        <point x="165" y="210"></point>
+        <point x="225" y="180"></point>
+        <point x="255" y="120"></point>
+        <point x="210" y="135"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="135" y="105"></point>
+        <point x="90" y="60"></point>
+        <point x="45" y="45"></point>
+        <point x="75" y="105"></point>
+        <point x="135" y="135"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="165" y="105"></point>
+        <point x="165" y="135"></point>
+        <point x="225" y="105"></point>
+        <point x="255" y="45"></point>
+        <point x="210" y="60"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="135" y="90"></point>
+        <point x="120" y="45"></point>
+        <point x="150" y="15"></point>
+        <point x="180" y="45"></point>
+        <point x="165" y="90"></point>
+      </polygon>
+    </shape>
+    <shape name="sheep" rotatable="false" editableColorIndex="15">
+      <circle x="203" y="65" marked="true" color="-1" diameter="88" filled="true"></circle>
+      <circle x="70" y="65" marked="true" color="-1" diameter="162" filled="true"></circle>
+      <circle x="150" y="105" marked="true" color="-1" diameter="120" filled="true"></circle>
+      <polygon color="-1920102913" filled="true" marked="false">
+        <point x="218" y="120"></point>
+        <point x="240" y="165"></point>
+        <point x="255" y="165"></point>
+        <point x="278" y="120"></point>
+      </polygon>
+      <circle x="214" y="72" marked="false" color="-1920102913" diameter="67" filled="true"></circle>
+      <rectangle endX="179" startY="223" marked="true" color="-1" endY="298" startX="164" filled="true"></rectangle>
+      <polygon color="-1" filled="true" marked="true">
+        <point x="45" y="285"></point>
+        <point x="30" y="285"></point>
+        <point x="30" y="240"></point>
+        <point x="15" y="195"></point>
+        <point x="45" y="210"></point>
+      </polygon>
+      <circle x="3" y="83" marked="true" color="-1" diameter="150" filled="true"></circle>
+      <rectangle endX="80" startY="221" marked="true" color="-1" endY="296" startX="65" filled="true"></rectangle>
+      <polygon color="-1" filled="true" marked="true">
+        <point x="195" y="285"></point>
+        <point x="210" y="285"></point>
+        <point x="210" y="240"></point>
+        <point x="240" y="210"></point>
+        <point x="195" y="210"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="false">
+        <point x="276" y="85"></point>
+        <point x="285" y="105"></point>
+        <point x="302" y="99"></point>
+        <point x="294" y="83"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="false">
+        <point x="219" y="85"></point>
+        <point x="210" y="105"></point>
+        <point x="193" y="99"></point>
+        <point x="201" y="83"></point>
+      </polygon>
+    </shape>
+    <shape name="square" rotatable="false" editableColorIndex="0">
+      <rectangle endX="270" startY="30" marked="true" color="-1920102913" endY="270" startX="30" filled="true"></rectangle>
+    </shape>
+    <shape name="square 2" rotatable="false" editableColorIndex="0">
+      <rectangle endX="270" startY="30" marked="true" color="-1920102913" endY="270" startX="30" filled="true"></rectangle>
+      <rectangle endX="240" startY="60" marked="false" color="255" endY="240" startX="60" filled="true"></rectangle>
+    </shape>
+    <shape name="star" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="151" y="1"></point>
+        <point x="185" y="108"></point>
+        <point x="298" y="108"></point>
+        <point x="207" y="175"></point>
+        <point x="242" y="282"></point>
+        <point x="151" y="216"></point>
+        <point x="59" y="282"></point>
+        <point x="94" y="175"></point>
+        <point x="3" y="108"></point>
+        <point x="116" y="108"></point>
+      </polygon>
+    </shape>
+    <shape name="target" rotatable="false" editableColorIndex="0">
+      <circle x="0" y="0" marked="true" color="-1920102913" diameter="300" filled="true"></circle>
+      <circle x="30" y="30" marked="false" color="255" diameter="240" filled="true"></circle>
+      <circle x="60" y="60" marked="true" color="-1920102913" diameter="180" filled="true"></circle>
+      <circle x="90" y="90" marked="false" color="255" diameter="120" filled="true"></circle>
+      <circle x="120" y="120" marked="true" color="-1920102913" diameter="60" filled="true"></circle>
+    </shape>
+    <shape name="tree" rotatable="false" editableColorIndex="0">
+      <circle x="118" y="3" marked="true" color="-1920102913" diameter="94" filled="true"></circle>
+      <rectangle endX="180" startY="195" marked="false" color="-1653716737" endY="300" startX="120" filled="true"></rectangle>
+      <circle x="65" y="21" marked="true" color="-1920102913" diameter="108" filled="true"></circle>
+      <circle x="116" y="41" marked="true" color="-1920102913" diameter="127" filled="true"></circle>
+      <circle x="45" y="90" marked="true" color="-1920102913" diameter="120" filled="true"></circle>
+      <circle x="104" y="74" marked="true" color="-1920102913" diameter="152" filled="true"></circle>
+    </shape>
+    <shape name="triangle" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="30"></point>
+        <point x="15" y="255"></point>
+        <point x="285" y="255"></point>
+      </polygon>
+    </shape>
+    <shape name="triangle 2" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="150" y="30"></point>
+        <point x="15" y="255"></point>
+        <point x="285" y="255"></point>
+      </polygon>
+      <polygon color="255" filled="true" marked="false">
+        <point x="151" y="99"></point>
+        <point x="225" y="223"></point>
+        <point x="75" y="224"></point>
+      </polygon>
+    </shape>
+    <shape name="truck" rotatable="false" editableColorIndex="0">
+      <rectangle endX="195" startY="45" marked="true" color="-1920102913" endY="187" startX="4" filled="true"></rectangle>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="296" y="193"></point>
+        <point x="296" y="150"></point>
+        <point x="259" y="134"></point>
+        <point x="244" y="104"></point>
+        <point x="208" y="104"></point>
+        <point x="207" y="194"></point>
+      </polygon>
+      <rectangle endX="195" startY="60" marked="false" color="-1" endY="105" startX="195" filled="true"></rectangle>
+      <polygon color="255" filled="true" marked="false">
+        <point x="238" y="112"></point>
+        <point x="252" y="141"></point>
+        <point x="219" y="141"></point>
+        <point x="218" y="112"></point>
+      </polygon>
+      <circle x="234" y="174" marked="false" color="255" diameter="42" filled="true"></circle>
+      <rectangle endX="214" startY="185" marked="true" color="-1920102913" endY="194" startX="181" filled="true"></rectangle>
+      <circle x="144" y="174" marked="false" color="255" diameter="42" filled="true"></circle>
+      <circle x="24" y="174" marked="false" color="255" diameter="42" filled="true"></circle>
+      <circle x="24" y="174" marked="true" color="-1920102913" diameter="42" filled="false"></circle>
+      <circle x="144" y="174" marked="true" color="-1920102913" diameter="42" filled="false"></circle>
+      <circle x="234" y="174" marked="true" color="-1920102913" diameter="42" filled="false"></circle>
+    </shape>
+    <shape name="turtle" rotatable="true" editableColorIndex="0">
+      <polygon color="1504722175" filled="true" marked="false">
+        <point x="215" y="204"></point>
+        <point x="240" y="233"></point>
+        <point x="246" y="254"></point>
+        <point x="228" y="266"></point>
+        <point x="215" y="252"></point>
+        <point x="193" y="210"></point>
+      </polygon>
+      <polygon color="1504722175" filled="true" marked="false">
+        <point x="195" y="90"></point>
+        <point x="225" y="75"></point>
+        <point x="245" y="75"></point>
+        <point x="260" y="89"></point>
+        <point x="269" y="108"></point>
+        <point x="261" y="124"></point>
+        <point x="240" y="105"></point>
+        <point x="225" y="105"></point>
+        <point x="210" y="105"></point>
+      </polygon>
+      <polygon color="1504722175" filled="true" marked="false">
+        <point x="105" y="90"></point>
+        <point x="75" y="75"></point>
+        <point x="55" y="75"></point>
+        <point x="40" y="89"></point>
+        <point x="31" y="108"></point>
+        <point x="39" y="124"></point>
+        <point x="60" y="105"></point>
+        <point x="75" y="105"></point>
+        <point x="90" y="105"></point>
+      </polygon>
+      <polygon color="1504722175" filled="true" marked="false">
+        <point x="132" y="85"></point>
+        <point x="134" y="64"></point>
+        <point x="107" y="51"></point>
+        <point x="108" y="17"></point>
+        <point x="150" y="2"></point>
+        <point x="192" y="18"></point>
+        <point x="192" y="52"></point>
+        <point x="169" y="65"></point>
+        <point x="172" y="87"></point>
+      </polygon>
+      <polygon color="1504722175" filled="true" marked="false">
+        <point x="85" y="204"></point>
+        <point x="60" y="233"></point>
+        <point x="54" y="254"></point>
+        <point x="72" y="266"></point>
+        <point x="85" y="252"></point>
+        <point x="107" y="210"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="119" y="75"></point>
+        <point x="179" y="75"></point>
+        <point x="209" y="101"></point>
+        <point x="224" y="135"></point>
+        <point x="220" y="225"></point>
+        <point x="175" y="261"></point>
+        <point x="128" y="261"></point>
+        <point x="81" y="224"></point>
+        <point x="74" y="135"></point>
+        <point x="88" y="99"></point>
+      </polygon>
+    </shape>
+    <shape name="wheel" rotatable="false" editableColorIndex="0">
+      <circle x="3" y="3" marked="true" color="-1920102913" diameter="294" filled="true"></circle>
+      <circle x="30" y="30" marked="false" color="255" diameter="240" filled="true"></circle>
+      <line endX="150" startY="285" marked="true" color="-1920102913" endY="15" startX="150"></line>
+      <line endX="285" startY="150" marked="true" color="-1920102913" endY="150" startX="15"></line>
+      <circle x="120" y="120" marked="true" color="-1920102913" diameter="60" filled="true"></circle>
+      <line endX="79" startY="40" marked="true" color="-1920102913" endY="269" startX="216"></line>
+      <line endX="269" startY="84" marked="true" color="-1920102913" endY="221" startX="40"></line>
+      <line endX="269" startY="216" marked="true" color="-1920102913" endY="79" startX="40"></line>
+      <line endX="221" startY="40" marked="true" color="-1920102913" endY="269" startX="84"></line>
+    </shape>
+    <shape name="wolf" rotatable="false" editableColorIndex="0">
+      <polygon color="255" filled="true" marked="false">
+        <point x="253" y="133"></point>
+        <point x="245" y="131"></point>
+        <point x="245" y="133"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="2" y="194"></point>
+        <point x="13" y="197"></point>
+        <point x="30" y="191"></point>
+        <point x="38" y="193"></point>
+        <point x="38" y="205"></point>
+        <point x="20" y="226"></point>
+        <point x="20" y="257"></point>
+        <point x="27" y="265"></point>
+        <point x="38" y="266"></point>
+        <point x="40" y="260"></point>
+        <point x="31" y="253"></point>
+        <point x="31" y="230"></point>
+        <point x="60" y="206"></point>
+        <point x="68" y="198"></point>
+        <point x="75" y="209"></point>
+        <point x="66" y="228"></point>
+        <point x="65" y="243"></point>
+        <point x="82" y="261"></point>
+        <point x="84" y="268"></point>
+        <point x="100" y="267"></point>
+        <point x="103" y="261"></point>
+        <point x="77" y="239"></point>
+        <point x="79" y="231"></point>
+        <point x="100" y="207"></point>
+        <point x="98" y="196"></point>
+        <point x="119" y="201"></point>
+        <point x="143" y="202"></point>
+        <point x="160" y="195"></point>
+        <point x="166" y="210"></point>
+        <point x="172" y="213"></point>
+        <point x="173" y="238"></point>
+        <point x="167" y="251"></point>
+        <point x="160" y="248"></point>
+        <point x="154" y="265"></point>
+        <point x="169" y="264"></point>
+        <point x="178" y="247"></point>
+        <point x="186" y="240"></point>
+        <point x="198" y="260"></point>
+        <point x="200" y="271"></point>
+        <point x="217" y="271"></point>
+        <point x="219" y="262"></point>
+        <point x="207" y="258"></point>
+        <point x="195" y="230"></point>
+        <point x="192" y="198"></point>
+        <point x="210" y="184"></point>
+        <point x="227" y="164"></point>
+        <point x="242" y="144"></point>
+        <point x="259" y="145"></point>
+        <point x="284" y="151"></point>
+        <point x="277" y="141"></point>
+        <point x="293" y="140"></point>
+        <point x="299" y="134"></point>
+        <point x="297" y="127"></point>
+        <point x="273" y="119"></point>
+        <point x="270" y="105"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="-1" y="195"></point>
+        <point x="14" y="180"></point>
+        <point x="36" y="166"></point>
+        <point x="40" y="153"></point>
+        <point x="53" y="140"></point>
+        <point x="82" y="131"></point>
+        <point x="134" y="133"></point>
+        <point x="159" y="126"></point>
+        <point x="188" y="115"></point>
+        <point x="227" y="108"></point>
+        <point x="236" y="102"></point>
+        <point x="238" y="98"></point>
+        <point x="268" y="86"></point>
+        <point x="269" y="92"></point>
+        <point x="281" y="87"></point>
+        <point x="269" y="103"></point>
+        <point x="269" y="113"></point>
+      </polygon>
+    </shape>
+    <shape name="x" rotatable="false" editableColorIndex="0">
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="270" y="75"></point>
+        <point x="225" y="30"></point>
+        <point x="30" y="225"></point>
+        <point x="75" y="270"></point>
+      </polygon>
+      <polygon color="-1920102913" filled="true" marked="true">
+        <point x="30" y="75"></point>
+        <point x="75" y="30"></point>
+        <point x="270" y="225"></point>
+        <point x="225" y="270"></point>
+      </polygon>
+    </shape>
+  </turtleShapes>
+  <linkShapes>
+    <shape name="default" curviness="0.0">
+      <lines>
+        <line x="-0.2" visible="false">
+          <dash value="0.0"></dash>
+          <dash value="1.0"></dash>
+        </line>
+        <line x="0.0" visible="true">
+          <dash value="1.0"></dash>
+          <dash value="0.0"></dash>
+        </line>
+        <line x="0.2" visible="false">
+          <dash value="0.0"></dash>
+          <dash value="1.0"></dash>
+        </line>
+      </lines>
+      <indicator>
+        <shape name="link direction" rotatable="true" editableColorIndex="0">
+          <line endX="90" startY="150" marked="true" color="-1920102913" endY="180" startX="150"></line>
+          <line endX="210" startY="150" marked="true" color="-1920102913" endY="180" startX="150"></line>
+        </shape>
+      </indicator>
+    </shape>
+  </linkShapes>
+  <previewCommands>setup repeat 75 [ go ]</previewCommands>
+  <experiments>
+    <experiment name="KRUI_S1_Pejalan100" repetitions="10" sequentialRunOrder="true" runMetricsEveryStep="false">
+      <setup>set Persen_Pejalan 100
+set Persen_Motor 0
+load1
+load2</setup>
+      <go>go</go>
+      <exitCondition><![CDATA[ticks * tick_to_sec >= golden_time_sec]]></exitCondition>
+      <runMetricsCondition><![CDATA[ticks * tick_to_sec >= golden_time_sec]]></runMetricsCondition>
+      <metrics>
+        <metric>ticks * tick_to_sec / 60</metric>
+        <metric>evacuation_rate</metric>
+        <metric>total_people</metric>
+        <metric>(count pedestrians with [evacuated?]) + 2 * (count motorcycles with [evacuated?]) + 4 * (count cars with [evacuated?])</metric>
+        <metric>count pedestrians with [evacuated?]</metric>
+        <metric>count motorcycles with [evacuated?]</metric>
+        <metric>count cars with [evacuated?]</metric>
+        <metric>peak_congestion</metric>
+        <metric>pedestrian-evac-rate</metric>
+        <metric>motorcycle-evac-rate</metric>
+        <metric>car-evac-rate</metric>
+        <metric>unrouted_people</metric>
+        <metric>time-to-pct 50</metric>
+        <metric>time-to-pct 90</metric>
+        <metric>time-to-pct 95</metric>
+      </metrics>
+    </experiment>
+    <experiment name="KRUI_S2_Pejalan50_Motor50" repetitions="10" sequentialRunOrder="true" runMetricsEveryStep="false">
+      <setup>set Persen_Pejalan 50
+set Persen_Motor 50
+load1
+load2</setup>
+      <go>go</go>
+      <exitCondition><![CDATA[ticks * tick_to_sec >= golden_time_sec]]></exitCondition>
+      <runMetricsCondition><![CDATA[ticks * tick_to_sec >= golden_time_sec]]></runMetricsCondition>
+      <metrics>
+        <metric>ticks * tick_to_sec / 60</metric>
+        <metric>evacuation_rate</metric>
+        <metric>total_people</metric>
+        <metric>(count pedestrians with [evacuated?]) + 2 * (count motorcycles with [evacuated?]) + 4 * (count cars with [evacuated?])</metric>
+        <metric>count pedestrians with [evacuated?]</metric>
+        <metric>count motorcycles with [evacuated?]</metric>
+        <metric>count cars with [evacuated?]</metric>
+        <metric>peak_congestion</metric>
+        <metric>pedestrian-evac-rate</metric>
+        <metric>motorcycle-evac-rate</metric>
+        <metric>car-evac-rate</metric>
+        <metric>unrouted_people</metric>
+        <metric>time-to-pct 50</metric>
+        <metric>time-to-pct 90</metric>
+        <metric>time-to-pct 95</metric>
+      </metrics>
+    </experiment>
+    <experiment name="KRUI_S3_Pejalan40_Motor40_Mobil20" repetitions="10" sequentialRunOrder="true" runMetricsEveryStep="false">
+      <setup>set Persen_Pejalan 40
+set Persen_Motor 40
+load1
+load2</setup>
+      <go>go</go>
+      <exitCondition><![CDATA[ticks * tick_to_sec >= golden_time_sec]]></exitCondition>
+      <runMetricsCondition><![CDATA[ticks * tick_to_sec >= golden_time_sec]]></runMetricsCondition>
+      <metrics>
+        <metric>ticks * tick_to_sec / 60</metric>
+        <metric>evacuation_rate</metric>
+        <metric>total_people</metric>
+        <metric>(count pedestrians with [evacuated?]) + 2 * (count motorcycles with [evacuated?]) + 4 * (count cars with [evacuated?])</metric>
+        <metric>count pedestrians with [evacuated?]</metric>
+        <metric>count motorcycles with [evacuated?]</metric>
+        <metric>count cars with [evacuated?]</metric>
+        <metric>peak_congestion</metric>
+        <metric>pedestrian-evac-rate</metric>
+        <metric>motorcycle-evac-rate</metric>
+        <metric>car-evac-rate</metric>
+        <metric>unrouted_people</metric>
+        <metric>time-to-pct 50</metric>
+        <metric>time-to-pct 90</metric>
+        <metric>time-to-pct 95</metric>
+      </metrics>
+    </experiment>
+    <experiment name="KRUI_S4_Pejalan30_Motor30_Mobil40" repetitions="10" sequentialRunOrder="true" runMetricsEveryStep="false">
+      <setup>set Persen_Pejalan 30
+set Persen_Motor 30
+load1
+load2</setup>
+      <go>go</go>
+      <exitCondition><![CDATA[ticks * tick_to_sec >= golden_time_sec]]></exitCondition>
+      <runMetricsCondition><![CDATA[ticks * tick_to_sec >= golden_time_sec]]></runMetricsCondition>
+      <metrics>
+        <metric>ticks * tick_to_sec / 60</metric>
+        <metric>evacuation_rate</metric>
+        <metric>total_people</metric>
+        <metric>(count pedestrians with [evacuated?]) + 2 * (count motorcycles with [evacuated?]) + 4 * (count cars with [evacuated?])</metric>
+        <metric>count pedestrians with [evacuated?]</metric>
+        <metric>count motorcycles with [evacuated?]</metric>
+        <metric>count cars with [evacuated?]</metric>
+        <metric>peak_congestion</metric>
+        <metric>pedestrian-evac-rate</metric>
+        <metric>motorcycle-evac-rate</metric>
+        <metric>car-evac-rate</metric>
+        <metric>unrouted_people</metric>
+        <metric>time-to-pct 50</metric>
+        <metric>time-to-pct 90</metric>
+        <metric>time-to-pct 95</metric>
+      </metrics>
+    </experiment>
+    <experiment name="KRUI_S5_Pejalan20_Motor20_Mobil60" repetitions="10" sequentialRunOrder="true" runMetricsEveryStep="false">
+      <setup>set Persen_Pejalan 20
+set Persen_Motor 20
+load1
+load2</setup>
+      <go>go</go>
+      <exitCondition><![CDATA[ticks * tick_to_sec >= golden_time_sec]]></exitCondition>
+      <runMetricsCondition><![CDATA[ticks * tick_to_sec >= golden_time_sec]]></runMetricsCondition>
+      <metrics>
+        <metric>ticks * tick_to_sec / 60</metric>
+        <metric>evacuation_rate</metric>
+        <metric>total_people</metric>
+        <metric>(count pedestrians with [evacuated?]) + 2 * (count motorcycles with [evacuated?]) + 4 * (count cars with [evacuated?])</metric>
+        <metric>count pedestrians with [evacuated?]</metric>
+        <metric>count motorcycles with [evacuated?]</metric>
+        <metric>count cars with [evacuated?]</metric>
+        <metric>peak_congestion</metric>
+        <metric>pedestrian-evac-rate</metric>
+        <metric>motorcycle-evac-rate</metric>
+        <metric>car-evac-rate</metric>
+        <metric>unrouted_people</metric>
+        <metric>time-to-pct 50</metric>
+        <metric>time-to-pct 90</metric>
+        <metric>time-to-pct 95</metric>
+      </metrics>
+    </experiment>
+        <experiment name="DELAY_S1_Pejalan100_d0" repetitions="30" sequentialRunOrder="true" runMetricsEveryStep="false">
+      <setup>random-seed behaviorspace-run-number
+set Persen_Pejalan 100
+set Persen_Motor 0
+set Tunda_Awal_Pejalan 0
+set Tunda_Awal_Kendaraan 0
+set Sebaran_Tunda_Pejalan 1
+set Sebaran_Tunda_Kendaraan 1
+set immediate_evacuation true
+load1
+load2</setup>
+      <go>go</go>
+      <exitCondition><![CDATA[ticks * tick_to_sec >= golden_time_sec]]></exitCondition>
+      <runMetricsCondition><![CDATA[ticks * tick_to_sec >= golden_time_sec]]></runMetricsCondition>
+      <metrics>
+        <metric>ticks * tick_to_sec / 60</metric>
+        <metric>evacuation_rate</metric>
+        <metric>total_people</metric>
+        <metric>(count pedestrians with [evacuated?]) + 2 * (count motorcycles with [evacuated?]) + 4 * (count cars with [evacuated?])</metric>
+        <metric>count pedestrians with [evacuated?]</metric>
+        <metric>count motorcycles with [evacuated?]</metric>
+        <metric>count cars with [evacuated?]</metric>
+        <metric>peak_congestion</metric>
+        <metric>pedestrian-evac-rate</metric>
+        <metric>motorcycle-evac-rate</metric>
+        <metric>car-evac-rate</metric>
+        <metric>unrouted_people</metric>
+        <metric>time-to-pct 50</metric>
+        <metric>time-to-pct 90</metric>
+        <metric>time-to-pct 95</metric>
+        <metric>Persen_Pejalan</metric>
+        <metric>Persen_Motor</metric>
+        <metric>Tunda_Awal_Pejalan</metric>
+      </metrics>
+    </experiment>
+    <experiment name="DELAY_S1_Pejalan100_d2" repetitions="30" sequentialRunOrder="true" runMetricsEveryStep="false">
+      <setup>random-seed behaviorspace-run-number
+set Persen_Pejalan 100
+set Persen_Motor 0
+set Tunda_Awal_Pejalan 2
+set Tunda_Awal_Kendaraan 2
+set Sebaran_Tunda_Pejalan 1
+set Sebaran_Tunda_Kendaraan 1
+set immediate_evacuation false
+load1
+load2</setup>
+      <go>go</go>
+      <exitCondition><![CDATA[ticks * tick_to_sec >= golden_time_sec]]></exitCondition>
+      <runMetricsCondition><![CDATA[ticks * tick_to_sec >= golden_time_sec]]></runMetricsCondition>
+      <metrics>
+        <metric>ticks * tick_to_sec / 60</metric>
+        <metric>evacuation_rate</metric>
+        <metric>total_people</metric>
+        <metric>(count pedestrians with [evacuated?]) + 2 * (count motorcycles with [evacuated?]) + 4 * (count cars with [evacuated?])</metric>
+        <metric>count pedestrians with [evacuated?]</metric>
+        <metric>count motorcycles with [evacuated?]</metric>
+        <metric>count cars with [evacuated?]</metric>
+        <metric>peak_congestion</metric>
+        <metric>pedestrian-evac-rate</metric>
+        <metric>motorcycle-evac-rate</metric>
+        <metric>car-evac-rate</metric>
+        <metric>unrouted_people</metric>
+        <metric>time-to-pct 50</metric>
+        <metric>time-to-pct 90</metric>
+        <metric>time-to-pct 95</metric>
+        <metric>Persen_Pejalan</metric>
+        <metric>Persen_Motor</metric>
+        <metric>Tunda_Awal_Pejalan</metric>
+      </metrics>
+    </experiment>
+    <experiment name="DELAY_S1_Pejalan100_d5" repetitions="30" sequentialRunOrder="true" runMetricsEveryStep="false">
+      <setup>random-seed behaviorspace-run-number
+set Persen_Pejalan 100
+set Persen_Motor 0
+set Tunda_Awal_Pejalan 5
+set Tunda_Awal_Kendaraan 5
+set Sebaran_Tunda_Pejalan 1
+set Sebaran_Tunda_Kendaraan 1
+set immediate_evacuation false
+load1
+load2</setup>
+      <go>go</go>
+      <exitCondition><![CDATA[ticks * tick_to_sec >= golden_time_sec]]></exitCondition>
+      <runMetricsCondition><![CDATA[ticks * tick_to_sec >= golden_time_sec]]></runMetricsCondition>
+      <metrics>
+        <metric>ticks * tick_to_sec / 60</metric>
+        <metric>evacuation_rate</metric>
+        <metric>total_people</metric>
+        <metric>(count pedestrians with [evacuated?]) + 2 * (count motorcycles with [evacuated?]) + 4 * (count cars with [evacuated?])</metric>
+        <metric>count pedestrians with [evacuated?]</metric>
+        <metric>count motorcycles with [evacuated?]</metric>
+        <metric>count cars with [evacuated?]</metric>
+        <metric>peak_congestion</metric>
+        <metric>pedestrian-evac-rate</metric>
+        <metric>motorcycle-evac-rate</metric>
+        <metric>car-evac-rate</metric>
+        <metric>unrouted_people</metric>
+        <metric>time-to-pct 50</metric>
+        <metric>time-to-pct 90</metric>
+        <metric>time-to-pct 95</metric>
+        <metric>Persen_Pejalan</metric>
+        <metric>Persen_Motor</metric>
+        <metric>Tunda_Awal_Pejalan</metric>
+      </metrics>
+    </experiment>
+    <experiment name="DELAY_S1_Pejalan100_d10" repetitions="30" sequentialRunOrder="true" runMetricsEveryStep="false">
+      <setup>random-seed behaviorspace-run-number
+set Persen_Pejalan 100
+set Persen_Motor 0
+set Tunda_Awal_Pejalan 10
+set Tunda_Awal_Kendaraan 10
+set Sebaran_Tunda_Pejalan 1
+set Sebaran_Tunda_Kendaraan 1
+set immediate_evacuation false
+load1
+load2</setup>
+      <go>go</go>
+      <exitCondition><![CDATA[ticks * tick_to_sec >= golden_time_sec]]></exitCondition>
+      <runMetricsCondition><![CDATA[ticks * tick_to_sec >= golden_time_sec]]></runMetricsCondition>
+      <metrics>
+        <metric>ticks * tick_to_sec / 60</metric>
+        <metric>evacuation_rate</metric>
+        <metric>total_people</metric>
+        <metric>(count pedestrians with [evacuated?]) + 2 * (count motorcycles with [evacuated?]) + 4 * (count cars with [evacuated?])</metric>
+        <metric>count pedestrians with [evacuated?]</metric>
+        <metric>count motorcycles with [evacuated?]</metric>
+        <metric>count cars with [evacuated?]</metric>
+        <metric>peak_congestion</metric>
+        <metric>pedestrian-evac-rate</metric>
+        <metric>motorcycle-evac-rate</metric>
+        <metric>car-evac-rate</metric>
+        <metric>unrouted_people</metric>
+        <metric>time-to-pct 50</metric>
+        <metric>time-to-pct 90</metric>
+        <metric>time-to-pct 95</metric>
+        <metric>Persen_Pejalan</metric>
+        <metric>Persen_Motor</metric>
+        <metric>Tunda_Awal_Pejalan</metric>
+      </metrics>
+    </experiment>
+    <experiment name="DELAY_S1_Pejalan100_d15" repetitions="30" sequentialRunOrder="true" runMetricsEveryStep="false">
+      <setup>random-seed behaviorspace-run-number
+set Persen_Pejalan 100
+set Persen_Motor 0
+set Tunda_Awal_Pejalan 15
+set Tunda_Awal_Kendaraan 15
+set Sebaran_Tunda_Pejalan 1
+set Sebaran_Tunda_Kendaraan 1
+set immediate_evacuation false
+load1
+load2</setup>
+      <go>go</go>
+      <exitCondition><![CDATA[ticks * tick_to_sec >= golden_time_sec]]></exitCondition>
+      <runMetricsCondition><![CDATA[ticks * tick_to_sec >= golden_time_sec]]></runMetricsCondition>
+      <metrics>
+        <metric>ticks * tick_to_sec / 60</metric>
+        <metric>evacuation_rate</metric>
+        <metric>total_people</metric>
+        <metric>(count pedestrians with [evacuated?]) + 2 * (count motorcycles with [evacuated?]) + 4 * (count cars with [evacuated?])</metric>
+        <metric>count pedestrians with [evacuated?]</metric>
+        <metric>count motorcycles with [evacuated?]</metric>
+        <metric>count cars with [evacuated?]</metric>
+        <metric>peak_congestion</metric>
+        <metric>pedestrian-evac-rate</metric>
+        <metric>motorcycle-evac-rate</metric>
+        <metric>car-evac-rate</metric>
+        <metric>unrouted_people</metric>
+        <metric>time-to-pct 50</metric>
+        <metric>time-to-pct 90</metric>
+        <metric>time-to-pct 95</metric>
+        <metric>Persen_Pejalan</metric>
+        <metric>Persen_Motor</metric>
+        <metric>Tunda_Awal_Pejalan</metric>
+      </metrics>
+    </experiment>
+    <experiment name="DELAY_S2_Pejalan50_Motor50_d0" repetitions="30" sequentialRunOrder="true" runMetricsEveryStep="false">
+      <setup>random-seed behaviorspace-run-number
+set Persen_Pejalan 50
+set Persen_Motor 50
+set Tunda_Awal_Pejalan 0
+set Tunda_Awal_Kendaraan 0
+set Sebaran_Tunda_Pejalan 1
+set Sebaran_Tunda_Kendaraan 1
+set immediate_evacuation true
+load1
+load2</setup>
+      <go>go</go>
+      <exitCondition><![CDATA[ticks * tick_to_sec >= golden_time_sec]]></exitCondition>
+      <runMetricsCondition><![CDATA[ticks * tick_to_sec >= golden_time_sec]]></runMetricsCondition>
+      <metrics>
+        <metric>ticks * tick_to_sec / 60</metric>
+        <metric>evacuation_rate</metric>
+        <metric>total_people</metric>
+        <metric>(count pedestrians with [evacuated?]) + 2 * (count motorcycles with [evacuated?]) + 4 * (count cars with [evacuated?])</metric>
+        <metric>count pedestrians with [evacuated?]</metric>
+        <metric>count motorcycles with [evacuated?]</metric>
+        <metric>count cars with [evacuated?]</metric>
+        <metric>peak_congestion</metric>
+        <metric>pedestrian-evac-rate</metric>
+        <metric>motorcycle-evac-rate</metric>
+        <metric>car-evac-rate</metric>
+        <metric>unrouted_people</metric>
+        <metric>time-to-pct 50</metric>
+        <metric>time-to-pct 90</metric>
+        <metric>time-to-pct 95</metric>
+        <metric>Persen_Pejalan</metric>
+        <metric>Persen_Motor</metric>
+        <metric>Tunda_Awal_Pejalan</metric>
+      </metrics>
+    </experiment>
+    <experiment name="DELAY_S2_Pejalan50_Motor50_d2" repetitions="30" sequentialRunOrder="true" runMetricsEveryStep="false">
+      <setup>random-seed behaviorspace-run-number
+set Persen_Pejalan 50
+set Persen_Motor 50
+set Tunda_Awal_Pejalan 2
+set Tunda_Awal_Kendaraan 2
+set Sebaran_Tunda_Pejalan 1
+set Sebaran_Tunda_Kendaraan 1
+set immediate_evacuation false
+load1
+load2</setup>
+      <go>go</go>
+      <exitCondition><![CDATA[ticks * tick_to_sec >= golden_time_sec]]></exitCondition>
+      <runMetricsCondition><![CDATA[ticks * tick_to_sec >= golden_time_sec]]></runMetricsCondition>
+      <metrics>
+        <metric>ticks * tick_to_sec / 60</metric>
+        <metric>evacuation_rate</metric>
+        <metric>total_people</metric>
+        <metric>(count pedestrians with [evacuated?]) + 2 * (count motorcycles with [evacuated?]) + 4 * (count cars with [evacuated?])</metric>
+        <metric>count pedestrians with [evacuated?]</metric>
+        <metric>count motorcycles with [evacuated?]</metric>
+        <metric>count cars with [evacuated?]</metric>
+        <metric>peak_congestion</metric>
+        <metric>pedestrian-evac-rate</metric>
+        <metric>motorcycle-evac-rate</metric>
+        <metric>car-evac-rate</metric>
+        <metric>unrouted_people</metric>
+        <metric>time-to-pct 50</metric>
+        <metric>time-to-pct 90</metric>
+        <metric>time-to-pct 95</metric>
+        <metric>Persen_Pejalan</metric>
+        <metric>Persen_Motor</metric>
+        <metric>Tunda_Awal_Pejalan</metric>
+      </metrics>
+    </experiment>
+    <experiment name="DELAY_S2_Pejalan50_Motor50_d5" repetitions="30" sequentialRunOrder="true" runMetricsEveryStep="false">
+      <setup>random-seed behaviorspace-run-number
+set Persen_Pejalan 50
+set Persen_Motor 50
+set Tunda_Awal_Pejalan 5
+set Tunda_Awal_Kendaraan 5
+set Sebaran_Tunda_Pejalan 1
+set Sebaran_Tunda_Kendaraan 1
+set immediate_evacuation false
+load1
+load2</setup>
+      <go>go</go>
+      <exitCondition><![CDATA[ticks * tick_to_sec >= golden_time_sec]]></exitCondition>
+      <runMetricsCondition><![CDATA[ticks * tick_to_sec >= golden_time_sec]]></runMetricsCondition>
+      <metrics>
+        <metric>ticks * tick_to_sec / 60</metric>
+        <metric>evacuation_rate</metric>
+        <metric>total_people</metric>
+        <metric>(count pedestrians with [evacuated?]) + 2 * (count motorcycles with [evacuated?]) + 4 * (count cars with [evacuated?])</metric>
+        <metric>count pedestrians with [evacuated?]</metric>
+        <metric>count motorcycles with [evacuated?]</metric>
+        <metric>count cars with [evacuated?]</metric>
+        <metric>peak_congestion</metric>
+        <metric>pedestrian-evac-rate</metric>
+        <metric>motorcycle-evac-rate</metric>
+        <metric>car-evac-rate</metric>
+        <metric>unrouted_people</metric>
+        <metric>time-to-pct 50</metric>
+        <metric>time-to-pct 90</metric>
+        <metric>time-to-pct 95</metric>
+        <metric>Persen_Pejalan</metric>
+        <metric>Persen_Motor</metric>
+        <metric>Tunda_Awal_Pejalan</metric>
+      </metrics>
+    </experiment>
+    <experiment name="DELAY_S2_Pejalan50_Motor50_d10" repetitions="30" sequentialRunOrder="true" runMetricsEveryStep="false">
+      <setup>random-seed behaviorspace-run-number
+set Persen_Pejalan 50
+set Persen_Motor 50
+set Tunda_Awal_Pejalan 10
+set Tunda_Awal_Kendaraan 10
+set Sebaran_Tunda_Pejalan 1
+set Sebaran_Tunda_Kendaraan 1
+set immediate_evacuation false
+load1
+load2</setup>
+      <go>go</go>
+      <exitCondition><![CDATA[ticks * tick_to_sec >= golden_time_sec]]></exitCondition>
+      <runMetricsCondition><![CDATA[ticks * tick_to_sec >= golden_time_sec]]></runMetricsCondition>
+      <metrics>
+        <metric>ticks * tick_to_sec / 60</metric>
+        <metric>evacuation_rate</metric>
+        <metric>total_people</metric>
+        <metric>(count pedestrians with [evacuated?]) + 2 * (count motorcycles with [evacuated?]) + 4 * (count cars with [evacuated?])</metric>
+        <metric>count pedestrians with [evacuated?]</metric>
+        <metric>count motorcycles with [evacuated?]</metric>
+        <metric>count cars with [evacuated?]</metric>
+        <metric>peak_congestion</metric>
+        <metric>pedestrian-evac-rate</metric>
+        <metric>motorcycle-evac-rate</metric>
+        <metric>car-evac-rate</metric>
+        <metric>unrouted_people</metric>
+        <metric>time-to-pct 50</metric>
+        <metric>time-to-pct 90</metric>
+        <metric>time-to-pct 95</metric>
+        <metric>Persen_Pejalan</metric>
+        <metric>Persen_Motor</metric>
+        <metric>Tunda_Awal_Pejalan</metric>
+      </metrics>
+    </experiment>
+    <experiment name="DELAY_S2_Pejalan50_Motor50_d15" repetitions="30" sequentialRunOrder="true" runMetricsEveryStep="false">
+      <setup>random-seed behaviorspace-run-number
+set Persen_Pejalan 50
+set Persen_Motor 50
+set Tunda_Awal_Pejalan 15
+set Tunda_Awal_Kendaraan 15
+set Sebaran_Tunda_Pejalan 1
+set Sebaran_Tunda_Kendaraan 1
+set immediate_evacuation false
+load1
+load2</setup>
+      <go>go</go>
+      <exitCondition><![CDATA[ticks * tick_to_sec >= golden_time_sec]]></exitCondition>
+      <runMetricsCondition><![CDATA[ticks * tick_to_sec >= golden_time_sec]]></runMetricsCondition>
+      <metrics>
+        <metric>ticks * tick_to_sec / 60</metric>
+        <metric>evacuation_rate</metric>
+        <metric>total_people</metric>
+        <metric>(count pedestrians with [evacuated?]) + 2 * (count motorcycles with [evacuated?]) + 4 * (count cars with [evacuated?])</metric>
+        <metric>count pedestrians with [evacuated?]</metric>
+        <metric>count motorcycles with [evacuated?]</metric>
+        <metric>count cars with [evacuated?]</metric>
+        <metric>peak_congestion</metric>
+        <metric>pedestrian-evac-rate</metric>
+        <metric>motorcycle-evac-rate</metric>
+        <metric>car-evac-rate</metric>
+        <metric>unrouted_people</metric>
+        <metric>time-to-pct 50</metric>
+        <metric>time-to-pct 90</metric>
+        <metric>time-to-pct 95</metric>
+        <metric>Persen_Pejalan</metric>
+        <metric>Persen_Motor</metric>
+        <metric>Tunda_Awal_Pejalan</metric>
+      </metrics>
+    </experiment>
+    <experiment name="DELAY_S3_Pejalan40_Motor40_Mobil20_d0" repetitions="30" sequentialRunOrder="true" runMetricsEveryStep="false">
+      <setup>random-seed behaviorspace-run-number
+set Persen_Pejalan 40
+set Persen_Motor 40
+set Tunda_Awal_Pejalan 0
+set Tunda_Awal_Kendaraan 0
+set Sebaran_Tunda_Pejalan 1
+set Sebaran_Tunda_Kendaraan 1
+set immediate_evacuation true
+load1
+load2</setup>
+      <go>go</go>
+      <exitCondition><![CDATA[ticks * tick_to_sec >= golden_time_sec]]></exitCondition>
+      <runMetricsCondition><![CDATA[ticks * tick_to_sec >= golden_time_sec]]></runMetricsCondition>
+      <metrics>
+        <metric>ticks * tick_to_sec / 60</metric>
+        <metric>evacuation_rate</metric>
+        <metric>total_people</metric>
+        <metric>(count pedestrians with [evacuated?]) + 2 * (count motorcycles with [evacuated?]) + 4 * (count cars with [evacuated?])</metric>
+        <metric>count pedestrians with [evacuated?]</metric>
+        <metric>count motorcycles with [evacuated?]</metric>
+        <metric>count cars with [evacuated?]</metric>
+        <metric>peak_congestion</metric>
+        <metric>pedestrian-evac-rate</metric>
+        <metric>motorcycle-evac-rate</metric>
+        <metric>car-evac-rate</metric>
+        <metric>unrouted_people</metric>
+        <metric>time-to-pct 50</metric>
+        <metric>time-to-pct 90</metric>
+        <metric>time-to-pct 95</metric>
+        <metric>Persen_Pejalan</metric>
+        <metric>Persen_Motor</metric>
+        <metric>Tunda_Awal_Pejalan</metric>
+      </metrics>
+    </experiment>
+    <experiment name="DELAY_S3_Pejalan40_Motor40_Mobil20_d2" repetitions="30" sequentialRunOrder="true" runMetricsEveryStep="false">
+      <setup>random-seed behaviorspace-run-number
+set Persen_Pejalan 40
+set Persen_Motor 40
+set Tunda_Awal_Pejalan 2
+set Tunda_Awal_Kendaraan 2
+set Sebaran_Tunda_Pejalan 1
+set Sebaran_Tunda_Kendaraan 1
+set immediate_evacuation false
+load1
+load2</setup>
+      <go>go</go>
+      <exitCondition><![CDATA[ticks * tick_to_sec >= golden_time_sec]]></exitCondition>
+      <runMetricsCondition><![CDATA[ticks * tick_to_sec >= golden_time_sec]]></runMetricsCondition>
+      <metrics>
+        <metric>ticks * tick_to_sec / 60</metric>
+        <metric>evacuation_rate</metric>
+        <metric>total_people</metric>
+        <metric>(count pedestrians with [evacuated?]) + 2 * (count motorcycles with [evacuated?]) + 4 * (count cars with [evacuated?])</metric>
+        <metric>count pedestrians with [evacuated?]</metric>
+        <metric>count motorcycles with [evacuated?]</metric>
+        <metric>count cars with [evacuated?]</metric>
+        <metric>peak_congestion</metric>
+        <metric>pedestrian-evac-rate</metric>
+        <metric>motorcycle-evac-rate</metric>
+        <metric>car-evac-rate</metric>
+        <metric>unrouted_people</metric>
+        <metric>time-to-pct 50</metric>
+        <metric>time-to-pct 90</metric>
+        <metric>time-to-pct 95</metric>
+        <metric>Persen_Pejalan</metric>
+        <metric>Persen_Motor</metric>
+        <metric>Tunda_Awal_Pejalan</metric>
+      </metrics>
+    </experiment>
+    <experiment name="DELAY_S3_Pejalan40_Motor40_Mobil20_d5" repetitions="30" sequentialRunOrder="true" runMetricsEveryStep="false">
+      <setup>random-seed behaviorspace-run-number
+set Persen_Pejalan 40
+set Persen_Motor 40
+set Tunda_Awal_Pejalan 5
+set Tunda_Awal_Kendaraan 5
+set Sebaran_Tunda_Pejalan 1
+set Sebaran_Tunda_Kendaraan 1
+set immediate_evacuation false
+load1
+load2</setup>
+      <go>go</go>
+      <exitCondition><![CDATA[ticks * tick_to_sec >= golden_time_sec]]></exitCondition>
+      <runMetricsCondition><![CDATA[ticks * tick_to_sec >= golden_time_sec]]></runMetricsCondition>
+      <metrics>
+        <metric>ticks * tick_to_sec / 60</metric>
+        <metric>evacuation_rate</metric>
+        <metric>total_people</metric>
+        <metric>(count pedestrians with [evacuated?]) + 2 * (count motorcycles with [evacuated?]) + 4 * (count cars with [evacuated?])</metric>
+        <metric>count pedestrians with [evacuated?]</metric>
+        <metric>count motorcycles with [evacuated?]</metric>
+        <metric>count cars with [evacuated?]</metric>
+        <metric>peak_congestion</metric>
+        <metric>pedestrian-evac-rate</metric>
+        <metric>motorcycle-evac-rate</metric>
+        <metric>car-evac-rate</metric>
+        <metric>unrouted_people</metric>
+        <metric>time-to-pct 50</metric>
+        <metric>time-to-pct 90</metric>
+        <metric>time-to-pct 95</metric>
+        <metric>Persen_Pejalan</metric>
+        <metric>Persen_Motor</metric>
+        <metric>Tunda_Awal_Pejalan</metric>
+      </metrics>
+    </experiment>
+    <experiment name="DELAY_S3_Pejalan40_Motor40_Mobil20_d10" repetitions="30" sequentialRunOrder="true" runMetricsEveryStep="false">
+      <setup>random-seed behaviorspace-run-number
+set Persen_Pejalan 40
+set Persen_Motor 40
+set Tunda_Awal_Pejalan 10
+set Tunda_Awal_Kendaraan 10
+set Sebaran_Tunda_Pejalan 1
+set Sebaran_Tunda_Kendaraan 1
+set immediate_evacuation false
+load1
+load2</setup>
+      <go>go</go>
+      <exitCondition><![CDATA[ticks * tick_to_sec >= golden_time_sec]]></exitCondition>
+      <runMetricsCondition><![CDATA[ticks * tick_to_sec >= golden_time_sec]]></runMetricsCondition>
+      <metrics>
+        <metric>ticks * tick_to_sec / 60</metric>
+        <metric>evacuation_rate</metric>
+        <metric>total_people</metric>
+        <metric>(count pedestrians with [evacuated?]) + 2 * (count motorcycles with [evacuated?]) + 4 * (count cars with [evacuated?])</metric>
+        <metric>count pedestrians with [evacuated?]</metric>
+        <metric>count motorcycles with [evacuated?]</metric>
+        <metric>count cars with [evacuated?]</metric>
+        <metric>peak_congestion</metric>
+        <metric>pedestrian-evac-rate</metric>
+        <metric>motorcycle-evac-rate</metric>
+        <metric>car-evac-rate</metric>
+        <metric>unrouted_people</metric>
+        <metric>time-to-pct 50</metric>
+        <metric>time-to-pct 90</metric>
+        <metric>time-to-pct 95</metric>
+        <metric>Persen_Pejalan</metric>
+        <metric>Persen_Motor</metric>
+        <metric>Tunda_Awal_Pejalan</metric>
+      </metrics>
+    </experiment>
+    <experiment name="DELAY_S3_Pejalan40_Motor40_Mobil20_d15" repetitions="30" sequentialRunOrder="true" runMetricsEveryStep="false">
+      <setup>random-seed behaviorspace-run-number
+set Persen_Pejalan 40
+set Persen_Motor 40
+set Tunda_Awal_Pejalan 15
+set Tunda_Awal_Kendaraan 15
+set Sebaran_Tunda_Pejalan 1
+set Sebaran_Tunda_Kendaraan 1
+set immediate_evacuation false
+load1
+load2</setup>
+      <go>go</go>
+      <exitCondition><![CDATA[ticks * tick_to_sec >= golden_time_sec]]></exitCondition>
+      <runMetricsCondition><![CDATA[ticks * tick_to_sec >= golden_time_sec]]></runMetricsCondition>
+      <metrics>
+        <metric>ticks * tick_to_sec / 60</metric>
+        <metric>evacuation_rate</metric>
+        <metric>total_people</metric>
+        <metric>(count pedestrians with [evacuated?]) + 2 * (count motorcycles with [evacuated?]) + 4 * (count cars with [evacuated?])</metric>
+        <metric>count pedestrians with [evacuated?]</metric>
+        <metric>count motorcycles with [evacuated?]</metric>
+        <metric>count cars with [evacuated?]</metric>
+        <metric>peak_congestion</metric>
+        <metric>pedestrian-evac-rate</metric>
+        <metric>motorcycle-evac-rate</metric>
+        <metric>car-evac-rate</metric>
+        <metric>unrouted_people</metric>
+        <metric>time-to-pct 50</metric>
+        <metric>time-to-pct 90</metric>
+        <metric>time-to-pct 95</metric>
+        <metric>Persen_Pejalan</metric>
+        <metric>Persen_Motor</metric>
+        <metric>Tunda_Awal_Pejalan</metric>
+      </metrics>
+    </experiment>
+      <experiment name="MAP_S1_d0" repetitions="1" sequentialRunOrder="true" runMetricsEveryStep="false">
+      <setup>random-seed behaviorspace-run-number
+set Persen_Pejalan 100
+set Persen_Motor 0
+set Tunda_Awal_Pejalan 0
+set Tunda_Awal_Kendaraan 0
+set Sebaran_Tunda_Pejalan 1
+set Sebaran_Tunda_Kendaraan 1
+set immediate_evacuation true
+load1
+load2
+set export_failed? true</setup>
+      <go>go</go>
+      <exitCondition><![CDATA[ticks * tick_to_sec >= golden_time_sec]]></exitCondition>
+      <runMetricsCondition><![CDATA[ticks * tick_to_sec >= golden_time_sec]]></runMetricsCondition>
+      <metrics>
+        <metric>ticks * tick_to_sec / 60</metric>
+        <metric>evacuation_rate</metric>
+        <metric>total_people</metric>
+        <metric>(count pedestrians with [evacuated?]) + 2 * (count motorcycles with [evacuated?]) + 4 * (count cars with [evacuated?])</metric>
+        <metric>count pedestrians with [evacuated?]</metric>
+        <metric>count motorcycles with [evacuated?]</metric>
+        <metric>count cars with [evacuated?]</metric>
+        <metric>peak_congestion</metric>
+        <metric>pedestrian-evac-rate</metric>
+        <metric>motorcycle-evac-rate</metric>
+        <metric>car-evac-rate</metric>
+        <metric>unrouted_people</metric>
+        <metric>time-to-pct 50</metric>
+        <metric>time-to-pct 90</metric>
+        <metric>time-to-pct 95</metric>
+        <metric>Persen_Pejalan</metric>
+        <metric>Persen_Motor</metric>
+        <metric>Tunda_Awal_Pejalan</metric>
+      </metrics>
+    </experiment>
+    <experiment name="MAP_S1_d5" repetitions="1" sequentialRunOrder="true" runMetricsEveryStep="false">
+      <setup>random-seed behaviorspace-run-number
+set Persen_Pejalan 100
+set Persen_Motor 0
+set Tunda_Awal_Pejalan 5
+set Tunda_Awal_Kendaraan 5
+set Sebaran_Tunda_Pejalan 1
+set Sebaran_Tunda_Kendaraan 1
+set immediate_evacuation false
+load1
+load2
+set export_failed? true</setup>
+      <go>go</go>
+      <exitCondition><![CDATA[ticks * tick_to_sec >= golden_time_sec]]></exitCondition>
+      <runMetricsCondition><![CDATA[ticks * tick_to_sec >= golden_time_sec]]></runMetricsCondition>
+      <metrics>
+        <metric>ticks * tick_to_sec / 60</metric>
+        <metric>evacuation_rate</metric>
+        <metric>total_people</metric>
+        <metric>(count pedestrians with [evacuated?]) + 2 * (count motorcycles with [evacuated?]) + 4 * (count cars with [evacuated?])</metric>
+        <metric>count pedestrians with [evacuated?]</metric>
+        <metric>count motorcycles with [evacuated?]</metric>
+        <metric>count cars with [evacuated?]</metric>
+        <metric>peak_congestion</metric>
+        <metric>pedestrian-evac-rate</metric>
+        <metric>motorcycle-evac-rate</metric>
+        <metric>car-evac-rate</metric>
+        <metric>unrouted_people</metric>
+        <metric>time-to-pct 50</metric>
+        <metric>time-to-pct 90</metric>
+        <metric>time-to-pct 95</metric>
+        <metric>Persen_Pejalan</metric>
+        <metric>Persen_Motor</metric>
+        <metric>Tunda_Awal_Pejalan</metric>
+      </metrics>
+    </experiment>
+    <experiment name="MAP_S1_d10" repetitions="1" sequentialRunOrder="true" runMetricsEveryStep="false">
+      <setup>random-seed behaviorspace-run-number
+set Persen_Pejalan 100
+set Persen_Motor 0
+set Tunda_Awal_Pejalan 10
+set Tunda_Awal_Kendaraan 10
+set Sebaran_Tunda_Pejalan 1
+set Sebaran_Tunda_Kendaraan 1
+set immediate_evacuation false
+load1
+load2
+set export_failed? true</setup>
+      <go>go</go>
+      <exitCondition><![CDATA[ticks * tick_to_sec >= golden_time_sec]]></exitCondition>
+      <runMetricsCondition><![CDATA[ticks * tick_to_sec >= golden_time_sec]]></runMetricsCondition>
+      <metrics>
+        <metric>ticks * tick_to_sec / 60</metric>
+        <metric>evacuation_rate</metric>
+        <metric>total_people</metric>
+        <metric>(count pedestrians with [evacuated?]) + 2 * (count motorcycles with [evacuated?]) + 4 * (count cars with [evacuated?])</metric>
+        <metric>count pedestrians with [evacuated?]</metric>
+        <metric>count motorcycles with [evacuated?]</metric>
+        <metric>count cars with [evacuated?]</metric>
+        <metric>peak_congestion</metric>
+        <metric>pedestrian-evac-rate</metric>
+        <metric>motorcycle-evac-rate</metric>
+        <metric>car-evac-rate</metric>
+        <metric>unrouted_people</metric>
+        <metric>time-to-pct 50</metric>
+        <metric>time-to-pct 90</metric>
+        <metric>time-to-pct 95</metric>
+        <metric>Persen_Pejalan</metric>
+        <metric>Persen_Motor</metric>
+        <metric>Tunda_Awal_Pejalan</metric>
+      </metrics>
+    </experiment>
+    <experiment name="MAP_S2_d0" repetitions="1" sequentialRunOrder="true" runMetricsEveryStep="false">
+      <setup>random-seed behaviorspace-run-number
+set Persen_Pejalan 50
+set Persen_Motor 50
+set Tunda_Awal_Pejalan 0
+set Tunda_Awal_Kendaraan 0
+set Sebaran_Tunda_Pejalan 1
+set Sebaran_Tunda_Kendaraan 1
+set immediate_evacuation true
+load1
+load2
+set export_failed? true</setup>
+      <go>go</go>
+      <exitCondition><![CDATA[ticks * tick_to_sec >= golden_time_sec]]></exitCondition>
+      <runMetricsCondition><![CDATA[ticks * tick_to_sec >= golden_time_sec]]></runMetricsCondition>
+      <metrics>
+        <metric>ticks * tick_to_sec / 60</metric>
+        <metric>evacuation_rate</metric>
+        <metric>total_people</metric>
+        <metric>(count pedestrians with [evacuated?]) + 2 * (count motorcycles with [evacuated?]) + 4 * (count cars with [evacuated?])</metric>
+        <metric>count pedestrians with [evacuated?]</metric>
+        <metric>count motorcycles with [evacuated?]</metric>
+        <metric>count cars with [evacuated?]</metric>
+        <metric>peak_congestion</metric>
+        <metric>pedestrian-evac-rate</metric>
+        <metric>motorcycle-evac-rate</metric>
+        <metric>car-evac-rate</metric>
+        <metric>unrouted_people</metric>
+        <metric>time-to-pct 50</metric>
+        <metric>time-to-pct 90</metric>
+        <metric>time-to-pct 95</metric>
+        <metric>Persen_Pejalan</metric>
+        <metric>Persen_Motor</metric>
+        <metric>Tunda_Awal_Pejalan</metric>
+      </metrics>
+    </experiment>
+    <experiment name="MAP_S2_d5" repetitions="1" sequentialRunOrder="true" runMetricsEveryStep="false">
+      <setup>random-seed behaviorspace-run-number
+set Persen_Pejalan 50
+set Persen_Motor 50
+set Tunda_Awal_Pejalan 5
+set Tunda_Awal_Kendaraan 5
+set Sebaran_Tunda_Pejalan 1
+set Sebaran_Tunda_Kendaraan 1
+set immediate_evacuation false
+load1
+load2
+set export_failed? true</setup>
+      <go>go</go>
+      <exitCondition><![CDATA[ticks * tick_to_sec >= golden_time_sec]]></exitCondition>
+      <runMetricsCondition><![CDATA[ticks * tick_to_sec >= golden_time_sec]]></runMetricsCondition>
+      <metrics>
+        <metric>ticks * tick_to_sec / 60</metric>
+        <metric>evacuation_rate</metric>
+        <metric>total_people</metric>
+        <metric>(count pedestrians with [evacuated?]) + 2 * (count motorcycles with [evacuated?]) + 4 * (count cars with [evacuated?])</metric>
+        <metric>count pedestrians with [evacuated?]</metric>
+        <metric>count motorcycles with [evacuated?]</metric>
+        <metric>count cars with [evacuated?]</metric>
+        <metric>peak_congestion</metric>
+        <metric>pedestrian-evac-rate</metric>
+        <metric>motorcycle-evac-rate</metric>
+        <metric>car-evac-rate</metric>
+        <metric>unrouted_people</metric>
+        <metric>time-to-pct 50</metric>
+        <metric>time-to-pct 90</metric>
+        <metric>time-to-pct 95</metric>
+        <metric>Persen_Pejalan</metric>
+        <metric>Persen_Motor</metric>
+        <metric>Tunda_Awal_Pejalan</metric>
+      </metrics>
+    </experiment>
+    <experiment name="MAP_S2_d10" repetitions="1" sequentialRunOrder="true" runMetricsEveryStep="false">
+      <setup>random-seed behaviorspace-run-number
+set Persen_Pejalan 50
+set Persen_Motor 50
+set Tunda_Awal_Pejalan 10
+set Tunda_Awal_Kendaraan 10
+set Sebaran_Tunda_Pejalan 1
+set Sebaran_Tunda_Kendaraan 1
+set immediate_evacuation false
+load1
+load2
+set export_failed? true</setup>
+      <go>go</go>
+      <exitCondition><![CDATA[ticks * tick_to_sec >= golden_time_sec]]></exitCondition>
+      <runMetricsCondition><![CDATA[ticks * tick_to_sec >= golden_time_sec]]></runMetricsCondition>
+      <metrics>
+        <metric>ticks * tick_to_sec / 60</metric>
+        <metric>evacuation_rate</metric>
+        <metric>total_people</metric>
+        <metric>(count pedestrians with [evacuated?]) + 2 * (count motorcycles with [evacuated?]) + 4 * (count cars with [evacuated?])</metric>
+        <metric>count pedestrians with [evacuated?]</metric>
+        <metric>count motorcycles with [evacuated?]</metric>
+        <metric>count cars with [evacuated?]</metric>
+        <metric>peak_congestion</metric>
+        <metric>pedestrian-evac-rate</metric>
+        <metric>motorcycle-evac-rate</metric>
+        <metric>car-evac-rate</metric>
+        <metric>unrouted_people</metric>
+        <metric>time-to-pct 50</metric>
+        <metric>time-to-pct 90</metric>
+        <metric>time-to-pct 95</metric>
+        <metric>Persen_Pejalan</metric>
+        <metric>Persen_Motor</metric>
+        <metric>Tunda_Awal_Pejalan</metric>
+      </metrics>
+    </experiment>
+    <experiment name="MAP_S3_d0" repetitions="1" sequentialRunOrder="true" runMetricsEveryStep="false">
+      <setup>random-seed behaviorspace-run-number
+set Persen_Pejalan 40
+set Persen_Motor 40
+set Tunda_Awal_Pejalan 0
+set Tunda_Awal_Kendaraan 0
+set Sebaran_Tunda_Pejalan 1
+set Sebaran_Tunda_Kendaraan 1
+set immediate_evacuation true
+load1
+load2
+set export_failed? true</setup>
+      <go>go</go>
+      <exitCondition><![CDATA[ticks * tick_to_sec >= golden_time_sec]]></exitCondition>
+      <runMetricsCondition><![CDATA[ticks * tick_to_sec >= golden_time_sec]]></runMetricsCondition>
+      <metrics>
+        <metric>ticks * tick_to_sec / 60</metric>
+        <metric>evacuation_rate</metric>
+        <metric>total_people</metric>
+        <metric>(count pedestrians with [evacuated?]) + 2 * (count motorcycles with [evacuated?]) + 4 * (count cars with [evacuated?])</metric>
+        <metric>count pedestrians with [evacuated?]</metric>
+        <metric>count motorcycles with [evacuated?]</metric>
+        <metric>count cars with [evacuated?]</metric>
+        <metric>peak_congestion</metric>
+        <metric>pedestrian-evac-rate</metric>
+        <metric>motorcycle-evac-rate</metric>
+        <metric>car-evac-rate</metric>
+        <metric>unrouted_people</metric>
+        <metric>time-to-pct 50</metric>
+        <metric>time-to-pct 90</metric>
+        <metric>time-to-pct 95</metric>
+        <metric>Persen_Pejalan</metric>
+        <metric>Persen_Motor</metric>
+        <metric>Tunda_Awal_Pejalan</metric>
+      </metrics>
+    </experiment>
+    <experiment name="MAP_S3_d5" repetitions="1" sequentialRunOrder="true" runMetricsEveryStep="false">
+      <setup>random-seed behaviorspace-run-number
+set Persen_Pejalan 40
+set Persen_Motor 40
+set Tunda_Awal_Pejalan 5
+set Tunda_Awal_Kendaraan 5
+set Sebaran_Tunda_Pejalan 1
+set Sebaran_Tunda_Kendaraan 1
+set immediate_evacuation false
+load1
+load2
+set export_failed? true</setup>
+      <go>go</go>
+      <exitCondition><![CDATA[ticks * tick_to_sec >= golden_time_sec]]></exitCondition>
+      <runMetricsCondition><![CDATA[ticks * tick_to_sec >= golden_time_sec]]></runMetricsCondition>
+      <metrics>
+        <metric>ticks * tick_to_sec / 60</metric>
+        <metric>evacuation_rate</metric>
+        <metric>total_people</metric>
+        <metric>(count pedestrians with [evacuated?]) + 2 * (count motorcycles with [evacuated?]) + 4 * (count cars with [evacuated?])</metric>
+        <metric>count pedestrians with [evacuated?]</metric>
+        <metric>count motorcycles with [evacuated?]</metric>
+        <metric>count cars with [evacuated?]</metric>
+        <metric>peak_congestion</metric>
+        <metric>pedestrian-evac-rate</metric>
+        <metric>motorcycle-evac-rate</metric>
+        <metric>car-evac-rate</metric>
+        <metric>unrouted_people</metric>
+        <metric>time-to-pct 50</metric>
+        <metric>time-to-pct 90</metric>
+        <metric>time-to-pct 95</metric>
+        <metric>Persen_Pejalan</metric>
+        <metric>Persen_Motor</metric>
+        <metric>Tunda_Awal_Pejalan</metric>
+      </metrics>
+    </experiment>
+    <experiment name="MAP_S3_d10" repetitions="1" sequentialRunOrder="true" runMetricsEveryStep="false">
+      <setup>random-seed behaviorspace-run-number
+set Persen_Pejalan 40
+set Persen_Motor 40
+set Tunda_Awal_Pejalan 10
+set Tunda_Awal_Kendaraan 10
+set Sebaran_Tunda_Pejalan 1
+set Sebaran_Tunda_Kendaraan 1
+set immediate_evacuation false
+load1
+load2
+set export_failed? true</setup>
+      <go>go</go>
+      <exitCondition><![CDATA[ticks * tick_to_sec >= golden_time_sec]]></exitCondition>
+      <runMetricsCondition><![CDATA[ticks * tick_to_sec >= golden_time_sec]]></runMetricsCondition>
+      <metrics>
+        <metric>ticks * tick_to_sec / 60</metric>
+        <metric>evacuation_rate</metric>
+        <metric>total_people</metric>
+        <metric>(count pedestrians with [evacuated?]) + 2 * (count motorcycles with [evacuated?]) + 4 * (count cars with [evacuated?])</metric>
+        <metric>count pedestrians with [evacuated?]</metric>
+        <metric>count motorcycles with [evacuated?]</metric>
+        <metric>count cars with [evacuated?]</metric>
+        <metric>peak_congestion</metric>
+        <metric>pedestrian-evac-rate</metric>
+        <metric>motorcycle-evac-rate</metric>
+        <metric>car-evac-rate</metric>
+        <metric>unrouted_people</metric>
+        <metric>time-to-pct 50</metric>
+        <metric>time-to-pct 90</metric>
+        <metric>time-to-pct 95</metric>
+        <metric>Persen_Pejalan</metric>
+        <metric>Persen_Motor</metric>
+        <metric>Tunda_Awal_Pejalan</metric>
+      </metrics>
+    </experiment>
+  </experiments>
+</model>
